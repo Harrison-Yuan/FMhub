@@ -95,10 +95,10 @@ export function DetailView({ detail, playing, onPlay }: Props) {
             <div className="flex flex-1 items-center justify-center bg-black">
               <div className="h-full w-full max-h-full">
                 <VideoPlayer
-                  key={playKey}
                   url={playing}
                   title={detail.title}
                   episodeLabel={playingLabel}
+                  playKey={playKey}
                 />
               </div>
             </div>

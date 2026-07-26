@@ -10,6 +10,7 @@ interface Props {
   referer?: string;
   title?: string;
   episodeLabel?: string;
+  playKey?: number;
 }
 
 interface DanmuItem {
@@ -84,7 +85,7 @@ async function tryBlobFallback(
   }
 }
 
-export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
+export function VideoPlayer({ url, referer, title, episodeLabel, playKey }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const artRef = useRef<Artplayer | null>(null);
   const danmukuRef = useRef<any>(null);
@@ -96,6 +97,12 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
   const hlsRef = useRef<Hls | null>(null);
   const [proxyPort, setProxyPort] = useState(0);
   const [tunWarning, setTunWarning] = useState(false);
+  const [hasError, setHasError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [url]);
 
   useEffect(() => {
     getProxyPort().then(setProxyPort);
@@ -294,6 +301,23 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
     const art = new Artplayer(option);
     artRef.current = art;
 
+    // ── 全屏：拦截 Artplayer 内置全屏，改为 Tauri 桌面原生全屏 ──
+    art.on("fullscreen", async (state) => {
+      if (state) {
+        // 退出 Artplayer 内置全屏（浏览器 Fullscreen API）
+        art.fullscreen = false;
+        // 切换 Tauri 窗口原生全屏（macOS 桌面 Space 级全屏）
+        try {
+          const { getCurrentWindow } = await import("@tauri-apps/api/window");
+          const win = getCurrentWindow();
+          const isFs = await win.isFullscreen();
+          await win.setFullscreen(!isFs);
+        } catch {
+          // 非 Tauri 环境（浏览器开发模式）静默失败
+        }
+      }
+    });
+
     // 插件引用
     art.on("ready", () => {
       const p = (art as any).plugins?.artplayerPluginDanmuku;
@@ -305,9 +329,11 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
       if (hlsRef.current) {
         hlsRef.current.stopLoad();
       }
-      const video = art.video;
-      if (video && !video.paused) {
-        video.pause();
+      // WebKit 原生 HLS workaround：video.pause() 后 AVFoundation 解码器不停止音频
+      // 通过 mute 强制停止音频输出（WebKit Bug #307003 / #287123）
+      const video = art.video as HTMLVideoElement | undefined;
+      if (video) {
+        video.muted = true;
       }
       if (hlsRef.current) {
         try {
@@ -328,6 +354,11 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
     art.on("play", () => {
       if (hlsRef.current) {
         hlsRef.current.startLoad();
+      }
+      // 恢复音频输出
+      const video = art.video as HTMLVideoElement | undefined;
+      if (video) {
+        video.muted = false;
       }
     });
 
@@ -361,6 +392,7 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
           art.play();
           console.log("[player] blob fallback succeeded");
         } else {
+          setHasError(true);
           console.warn(
             "[player] blob fallback also failed. The CDN likely requires the m3u8 source. Try switching source group.",
           );
@@ -369,31 +401,52 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
     });
 
     art.on("destroy", () => {
-      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
-      blobUrlRef.current = null;
-      hlsRef.current = null;
-      artRef.current = null;
       danmukuRef.current = null;
     });
 
     return () => {
       destroyed = true;
-      if (artRef.current) {
-        // 先暂停确保音频停止，再销毁
+      // 先销毁 hls.js，确保 MediaSource 被正确释放
+      if (hlsRef.current) {
         try {
-          artRef.current.pause();
+          hlsRef.current.destroy();
         } catch {
           /* ignore */
         }
-        artRef.current.destroy(true);
+        hlsRef.current = null;
+      }
+      // 强制停止视频元素的所有媒体加载
+      const videoEl = artRef.current?.video as HTMLVideoElement | undefined;
+      if (videoEl) {
+        try {
+          // WebKit 原生 HLS workaround：先 mute 强制停止音频输出
+          videoEl.muted = true;
+          videoEl.pause();
+          videoEl.removeAttribute("src");
+          videoEl.load();
+        } catch {
+          /* ignore */
+        }
+      }
+      // 最后销毁 Artplayer
+      if (artRef.current) {
+        try {
+          artRef.current.destroy(true);
+        } catch {
+          /* ignore */
+        }
         artRef.current = null;
+      }
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, referer]);
+  }, [url, referer, playKey, retryCount]);
 
   return (
-    <>
+    <div className="relative h-full w-full">
       {tunWarning && (
         <div
           className="absolute left-0 right-0 top-0 z-50 flex items-center gap-3 px-4 py-2 text-[12px]"
@@ -447,7 +500,64 @@ export function VideoPlayer({ url, referer, title, episodeLabel }: Props) {
           </button>
         </div>
       )}
+      {hasError && (
+        <div
+          className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-4"
+          style={{
+            background: "rgba(0,0,0,0.85)",
+            backdropFilter: "blur(8px)",
+          }}
+        >
+          <svg
+            className="h-10 w-10"
+            style={{ color: "rgba(255,255,255,0.4)" }}
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={1.5}
+              d="M12 9v2m0 4h.01M5.07 19H19a2 2 0 001.75-2.75L13.75 4a2 2 0 00-3.5 0L3.25 16.25A2 2 0 005.07 19z"
+            />
+          </svg>
+          <p
+            className="text-[15px] font-medium"
+            style={{ color: "rgba(255,255,255,0.6)" }}
+          >
+            播放失败，请重试或切换其他资源
+          </p>
+          <button
+            onClick={() => {
+              setHasError(false);
+              setRetryCount((c) => c + 1);
+            }}
+            className="flex items-center gap-2 rounded-xl px-5 py-2.5 text-[14px] font-semibold transition-all duration-200 active:scale-[0.95]"
+            style={{
+              background: "var(--primary, #007aff)",
+              color: "#fff",
+              boxShadow: "0 4px 16px rgba(0,122,255,0.3)",
+            }}
+          >
+            <svg
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              />
+            </svg>
+            重新播放
+          </button>
+        </div>
+      )}
       <div ref={containerRef} className="relative h-full w-full bg-black" />
-    </>
+    </div>
   );
 }
