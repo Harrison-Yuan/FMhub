@@ -44,7 +44,7 @@
 - **多源聚合搜索** — 同时搜索量子、非凡、红牛、短剧等多家资源站，结果聚合去重排序
 - **分类发现** — 按电影、电视剧、综艺、动漫、短剧分类浏览，智能映射各源分类ID
 - **ArtPlayer 最强播放器** — 集成 ArtPlayer 5，支持倍速、画中画、截图、AirPlay、弹幕
-- **弹幕系统** — 接入弹弹play 弹幕接口，自动匹配当前视频弹幕
+- **弹幕系统** — 支持自部署 Cloudflare Workers 弹幕源，自动匹配当前视频弹幕，SQLite 本地缓存
 - **跨源剧集** — 自动聚合多源的剧集信息，一键切换播放源
 - **增量搜索** — 先到先返，首批结果毫秒级展示，后续源逐步追加
 - **源健康管理** — 自动检测源可用性，连续失败暂停查询，5分钟自动恢复
@@ -122,7 +122,7 @@ sudo apt-get install -y \
 | 样式 | [Tailwind CSS v4](https://tailwindcss.com) | 原子化样式 |
 | UI 组件 | [shadcn/ui](https://ui.shadcn.com) | 标准化组件 |
 | 播放器 | [ArtPlayer 5](https://artplayer.org) | 视频播放 |
-| 弹幕 | [artplayer-plugin-danmuku](https://github.com/zhw2590582/artplayer-plugin-danmuku) + [弹弹play](https://api.dandanplay.net) | 弹幕系统 |
+| 弹幕 | [artplayer-plugin-danmuku](https://github.com/zhw2590582/artplayer-plugin-danmuku) + [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) | 弹幕系统（自部署 CF Workers） |
 | HLS | [hls.js](https://github.com/video-dev/hls.js) | m3u8 流支持 |
 | 后端 | [Rust](https://www.rust-lang.org) + [reqwest](https://docs.rs/reqwest) | HTTP 客户端 |
 | 数据格式 | Apple CMS (TVBox type=1) | 视频数据源 |
@@ -137,19 +137,26 @@ sudo apt-get install -y \
 │  │  Backend  │◄─┤  Frontend│  │  + hls.js    │  │
 │  │           │  │          │  │              │  │
 │  │  Sources  │  │  Search  │  │  多码率自适应 │  │
-│  │  Priority │  │  Detail  │  │  弹幕同步    │  │
-│  │  Health   │  │  Browse  │  │  no_proxy    │  │
-│  │  Proxy*   │  │  Scroll  │  │  代理直连    │  │
+│  │  Priority │  │  Detail  │  │  弹幕渲染    │  │
+│  │  Health   │  │  Browse  │  │  ProxiedImg  │  │
+│  │  Proxy*   │  │  Scroll  │  │  no_proxy    │  │
+│  │  Danmaku  │  │          │  │  代理直连    │  │
 │  └─────┬─────┘  └────┬─────┘  └──────────────┘  │
 └────────┼─────────────┼──────────────────────────┘
          │             │
-    ┌────▼─────────────▼────┐
-    │    Apple CMS 资源站    │
-    │  量子 · 非凡 · 红牛    │
-    │  短剧 · TVBox 发现    │
-    └───────────────────────┘
+    ┌────▼─────────────▼──────┐
+    │   Apple CMS 资源站      │
+    │  量子 · 非凡 · 红牛     │
+    │  短剧 · TVBox 发现      │
+    └───────────┬─────────────┘
+                │
+    ┌───────────▼─────────────┐
+    │  Cloudflare Workers      │
+    │  (自部署 danmu_api)      │
+    │  B站/优酷/腾讯弹幕源     │
+    └─────────────────────────┘
     ▲ *Proxy with no_proxy()
-    └── 绕过系统代理直连 CDN
+    └── API直连CDN；弹幕走Clash
 ```
 
 ### 数据流
@@ -232,6 +239,27 @@ sudo apt-get install -y \
 </details>
 
 <details>
+<summary><strong>弹幕不显示 / 加载失败？</strong></summary>
+
+弹幕数据通过自部署的 Cloudflare Workers 获取。需要：
+1. 部署 [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) 到 Cloudflare Workers
+2. 在 `lib.rs` 中修改 `DANMAKU_WORKERS_BASE` 常量为你的 Workers 地址
+3. 建议绑定自定义域名（`*.workers.dev` 在国内可能被限速）
+4. 如果使用了系统代理（Clash），弹幕客户端会自动走代理访问 Workers（与视频源直连互不干扰）
+
+弹幕有 SQLite 本地缓存（24 小时过期），第二次播放同一集无需远程请求。
+</details>
+
+<details>
+<summary><strong>海报/封面不显示？</strong></summary>
+
+海报通过本地代理加载，自动绕过系统代理直连 CDN。如果仍然不显示：
+- 检查控制台输出 `[fetch] '源名' item 'xxx' has NO poster` — 如果出现说明 API 本身没返回封面
+- 首页无封面可能是资源站列表接口不返回封面字段，可以尝试使用分类浏览
+- 切换视频源（不同源的海报 URL 来源不同）
+</details>
+
+<details>
 <summary><strong>如何添加新的资源站？</strong></summary>
 
 参考 [API.md](./API.md) 中的接口格式，在 `sources.rs` 的 `BUILTIN_SOURCES` 中添加入口，或提 issue 由社区维护映射表。
@@ -255,6 +283,6 @@ sudo apt-get install -y \
 
 - [Apple CMS](https://github.com/magicblack/maccms10) — 视频数据标准
 - [ArtPlayer](https://artplayer.org) — 优秀的播放器
-- [弹弹play](https://www.dandanplay.com) — 弹幕数据
+- [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) — 弹幕聚合 API
 - [TVBox](https://github.com/CatVodTVOfficial/TVBoxOSC) — 资源发现
 - [shadcn/ui](https://ui.shadcn.com) — UI 组件
