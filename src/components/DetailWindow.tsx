@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { getVideoDetail } from "../lib/api";
 import { DetailView } from "./DetailView";
-import { VideoPlayer } from "./VideoPlayer";
 import { ToastContainer } from "./Toast";
 import type { VideoDetail } from "../types";
 
@@ -132,13 +131,6 @@ export function DetailWindow() {
         playing={playing}
         onPlay={(url) => setPlaying(url)}
       />
-      {playing && (
-        <VideoPlayer
-          url={playing}
-          title={detail.title}
-          episodeLabel=""
-        />
-      )}
       <ToastContainer />
     </>
   );

@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
+import { prefetchMedia } from "../lib/api";
 import type { VideoDetail, EpisodeItem } from "../types";
 import { getSourceDisplayName } from "../lib/utils";
 import { ProxiedImg } from "./ProxiedImg";
@@ -25,6 +26,7 @@ export function DetailView({ detail, playing, onPlay }: Props) {
   const [playingLabel, setPlayingLabel] = useState<string>("");
   const [playKey, setPlayKey] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const prefetchedRef = useRef<Set<string>>(new Set());
 
   const displayedEps = showAll ? episodes : episodes.slice(0, 30);
 
@@ -63,6 +65,28 @@ export function DetailView({ detail, playing, onPlay }: Props) {
       });
     }
   };
+
+  // 当前集开始后，后台预热下一集清单与首批分片
+  useEffect(() => {
+    if (!playingLabel || episodes.length === 0) return;
+    const index = episodes.findIndex((episode) => episode.label === playingLabel);
+    const next = index >= 0 ? episodes[index + 1] : undefined;
+    if (
+      !next?.url ||
+      next.url === playing ||
+      prefetchedRef.current.has(next.url)
+    ) {
+      return;
+    }
+    prefetchedRef.current.add(next.url);
+    let referer: string | undefined;
+    try {
+      referer = new URL(next.url).origin + "/";
+    } catch {
+      referer = undefined;
+    }
+    void prefetchMedia(next.url, referer);
+  }, [episodes, playingLabel, playing]);
 
   const handleSourceChange = (index: number) => {
     const prevLabel = playingLabel;

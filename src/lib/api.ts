@@ -104,6 +104,21 @@ export async function getProxyPort(): Promise<number> {
   }
 }
 
+/** 预取下一集：后台拉取清单并预热代理分片缓存，失败不影响播放 */
+export async function prefetchMedia(
+  url: string,
+  referer?: string,
+): Promise<void> {
+  try {
+    await invoke("prefetch_media", {
+      url,
+      referer: referer ?? null,
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
 export interface ProxyModeInfo {
   has_tun: boolean;
   has_http_proxy: boolean;

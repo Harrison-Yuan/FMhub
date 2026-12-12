@@ -27,7 +27,23 @@ use sources::{collect_sources, SourceStatus};
 
 #[tauri::command]
 async fn get_proxy_port() -> u16 {
-    proxy::get_proxy_port().unwrap_or(0)
+    // 代理在 setup 中异步启动，前端可能先于监听就绪发起查询；
+    // 这里短暂等待，避免播放器永久拿到 0 而绕过代理。
+    for _ in 0..50 {
+        if let Some(port) = proxy::get_proxy_port() {
+            if port != 0 {
+                return port;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    0
+}
+
+/// 预取下一集：在后台拉取清单并预热代理分片缓存
+#[tauri::command]
+async fn prefetch_media(url: String, referer: Option<String>) {
+    proxy::prefetch_media(url, referer).await;
 }
 
 /// 检测系统代理模式
@@ -409,6 +425,7 @@ pub fn run() {
             detail::get_video_detail,
             detail::fetch_source_detail,
             get_proxy_port,
+            prefetch_media,
             check_proxy_mode,
             check_sources,
             fetch_categories,
