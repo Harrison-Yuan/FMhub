@@ -3,12 +3,15 @@
 | 平台 | 文件 |
 |---|---|
 | macOS（Apple Silicon） | `Zhuiju_<version>_aarch64.dmg` |
+| Windows（x64） | `Zhuiju_<version>_x64-setup.exe` |
 
-下载 DMG 后双击打开，把「追剧」拖进 Applications 即可。
+- macOS：双击 DMG，把「追剧」拖进 Applications。
+- Windows：双击 `x64-setup.exe` 安装，默认装到当前用户目录，无需管理员权限。
 
 ## 系统要求
 
 - macOS 12 及以上，Apple Silicon（M 系列）芯片
+- Windows 10 / 11（x64），需要系统自带 WebView2 运行时（Win11 自带，Win10 一般已随 Edge 安装）
 - 需要能访问视频采集源与视频 CDN 的网络环境
 
 ## macOS 首次打开提示
@@ -20,6 +23,10 @@ xattr -dr com.apple.quarantine /Applications/追剧.app
 ```
 
 或右键 App → 打开 → 仍要打开。
+
+## Windows 首次运行提示
+
+安装包未做代码签名，SmartScreen 可能提示「Windows 已保护你的电脑」。点击「更多信息」→「仍要运行」即可。
 
 ## 说明
 

@@ -226,6 +226,7 @@ jobs:
           name: 追剧 ${{ env.TAG }}
           draft: false
           prerelease: false
+          allow_updates: true
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
             src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg

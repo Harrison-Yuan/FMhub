@@ -55,6 +55,70 @@ struct ProxyModeInfo {
     pub has_http_proxy: bool,
 }
 
+/// 检测是否存在虚拟网卡模式的代理（Clash TUN / Surge / V2Ray / WireGuard 等）
+fn detect_tun_proxy() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(output) = std::process::Command::new("ifconfig").output() else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // 检测有 IPv4 地址的 utun 接口（代理 TUN 激活的标志）
+        // 系统服务创建的 utun 通常只有 IPv6，代理才有 IPv4
+        let lines: Vec<&str> = stdout.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            if line.starts_with("utun") && line.contains(": flags=") {
+                i += 1;
+                while i < lines.len() {
+                    let next = lines[i];
+                    if !next.starts_with(' ') && !next.starts_with('\t') {
+                        break; // 下一个接口开始了
+                    }
+                    if next.trim_start().starts_with("inet ") {
+                        return true;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(output) = std::process::Command::new("ifconfig").output() else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout.lines().filter(|l| l.starts_with("tun")).count() > 0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // ipconfig /all 会列出网卡描述，代理的虚拟网卡通常带有这些关键字
+        let Ok(output) = std::process::Command::new("ipconfig").arg("/all").output() else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        [
+            "tap-windows",
+            "wintun",
+            "wireguard",
+            "openvpn",
+            "clash",
+            "tun",
+        ]
+        .iter()
+        .any(|keyword| stdout.contains(keyword))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 #[tauri::command]
 fn check_proxy_mode() -> ProxyModeInfo {
     let has_http_proxy = std::env::var("HTTP_PROXY")
@@ -65,49 +129,7 @@ fn check_proxy_mode() -> ProxyModeInfo {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
 
-    let has_tun = std::process::Command::new("ifconfig")
-        .output()
-        .ok()
-        .map(|output| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            #[cfg(target_os = "macos")]
-            {
-                // 检测有 IPv4 地址的 utun 接口（代理 TUN 激活的标志）
-                // 系统服务创建的 utun 通常只有 IPv6，代理才有 IPv4
-                let lines: Vec<&str> = stdout.lines().collect();
-                let mut i = 0;
-                while i < lines.len() {
-                    let line = lines[i];
-                    if line.starts_with("utun") && line.contains(": flags=") {
-                        // 查看此接口后续缩进行中是否有 IPv4 地址
-                        i += 1;
-                        while i < lines.len() {
-                            let next = lines[i];
-                            if !next.starts_with(' ') && !next.starts_with('\t') {
-                                break; // 下一个接口开始了
-                            }
-                            if next.trim_start().starts_with("inet ") {
-                                return true;
-                            }
-                            i += 1;
-                        }
-                        continue; // while 外层会再 i++
-                    }
-                    i += 1;
-                }
-                false
-            }
-            #[cfg(target_os = "linux")]
-            {
-                stdout.lines().filter(|l| l.starts_with("tun")).count() > 0
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            {
-                let _ = stdout;
-                false
-            }
-        })
-        .unwrap_or(false);
+    let has_tun = detect_tun_proxy();
 
     ProxyModeInfo { has_tun, has_http_proxy }
 }
