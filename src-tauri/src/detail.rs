@@ -246,12 +246,4 @@ async fn fetch_source_detail_impl(
     vec![]
 }
 
-/// 按标题在指定源中搜索视频并返回其剧集分组（Tauri 命令，按需查询）
-#[tauri::command]
-pub async fn fetch_source_detail(
-    keyword: String,
-    source_name: String,
-    api_url: String,
-) -> Vec<SourceGroup> {
-    fetch_source_detail_impl(&source_name, &api_url, &keyword).await
-}
+

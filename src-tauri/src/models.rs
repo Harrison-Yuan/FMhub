@@ -109,10 +109,15 @@ pub struct AppleCmsResponse {
 }
 
 /// Apple CMS 返回的分类项
+///
+/// 多数源会带 type_pid（0 = 一级分类，>0 = 所属父分类的 type_id），
+/// 少数源不返回该字段，因此用 serde default 兜底为 0。
 #[derive(Debug, Deserialize, Clone)]
 pub struct ClassItem {
     pub type_id: i32,
     pub type_name: String,
+    #[serde(default)]
+    pub type_pid: i32,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -128,12 +133,8 @@ pub struct AppleCmsItem {
     pub vod_hits: Option<i64>,
     #[serde(default, deserialize_with = "de_score")]
     pub vod_score: Option<f64>,
-    pub vod_time: Option<String>,
     pub vod_year: Option<String>,
     pub vod_area: Option<String>,
-    pub vod_lang: Option<String>,
-    pub vod_actor: Option<String>,
-    pub vod_director: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

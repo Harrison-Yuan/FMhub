@@ -32,15 +32,23 @@ const TVBOX_CONFIGS: &[&str] = &[
     "https://9280.kstore.vip/wex.json",
 ];
 
-/// 可直接播放的苹果 CMS 采集源（type=1 XML/JSON API）
+/// 可直接播放的苹果 CMS 采集源（type=1 JSON API）
 ///
-/// 只收录经过实测可达的源；不可达的源会在运行时被健康检查自动剔除。
+/// 2026-12 实测：分类接口、详情接口均可用且返回封面。
+/// 不可达的源仍会在运行时被健康检查自动剔除。
 pub const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ("无尽资源", "https://api.wujinapi.com/api.php/provide/vod/at/json"),
     ("非凡资源", "https://api.ffzyapi.com/api.php/provide/vod/at/json"),
-    ("量子资源", "https://cj.lziapi.com/api.php/provide/vod/at/json"),
-    ("红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/at/json"),
-    ("短剧资源", "https://api.duanjuzy.com/api.php/provide/vod/at/json"),
+    ("量子资源", "https://lzizy1.com/api.php/provide/vod"),
+    ("索尼资源", "https://suoniapi.com/api.php/provide/vod"),
+    ("如意资源", "https://cj.rycjapi.com/api.php/provide/vod"),
+    ("天涯资源", "https://tyyszy.com/api.php/provide/vod"),
+    ("1080资源", "https://api.1080zyku.com/inc/api_mac10.php"),
+    ("百度采集", "https://api.apibdzy.com/api.php/provide/vod"),
+    ("火狐资源", "https://hhzyapi.com/api.php/provide/vod"),
+    ("U酷资源", "https://api.ukuapi88.com/api.php/provide/vod"),
+    ("ikun资源", "https://ikunzyapi.com/api.php/provide/vod"),
+    ("电影天堂", "https://caiji.dyttzyapi.com/api.php/provide/vod"),
 ];
 
 // ─── 优先级查询策略 ─────────────────────────────────────────────────────────
@@ -173,6 +181,16 @@ fn extract_type1(text: &str) -> Vec<SourceDef> {
     out
 }
 
+/// 去掉配置里自带的查询串（如 `?ac=list`），只保留 base，
+/// 便于与内置源去重，也避免拼出 `...?ac=list/?ac=detail` 这类坏地址。
+fn normalize_api_url(url: &str) -> String {
+    let base = match url.find('?') {
+        Some(index) => &url[..index],
+        None => url,
+    };
+    base.trim_end_matches('/').to_string()
+}
+
 fn strip_comments(json: &str) -> String {
     let mut r = String::with_capacity(json.len());
     let c: Vec<char> = json.chars().collect();
@@ -295,7 +313,7 @@ pub async fn collect_sources() -> Vec<SourceDef> {
             if let Ok(Some(text)) = r {
                 for s in extract_type1(&text) {
                     // 部分配置使用中文域名，reqwest 需要 ASCII 主机名，统一转 punycode
-                    let url = idn_encode(&s.url);
+                    let url = idn_encode(&normalize_api_url(&s.url));
                     if seen.insert(url.clone()) {
                         let name = s.name.trim().to_string();
                         if !name.is_empty() {
@@ -325,11 +343,4 @@ pub async fn collect_sources() -> Vec<SourceDef> {
     sources
 }
 
-/// 源连通性状态
-#[derive(serde::Serialize)]
-pub struct SourceStatus {
-    pub name: String,
-    pub url: String,
-    pub reachable: bool,
-    pub latency_ms: u64,
-}
+

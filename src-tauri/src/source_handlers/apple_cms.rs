@@ -20,43 +20,44 @@ pub struct AppleCmsHandler;
 
 impl SourceHandler for AppleCmsHandler {
     fn build_list_url(&self, base: &str, config: Option<&SourceConfig>, params: &SearchUrlParams) -> String {
-        let mut url = format!("{}/?ac=list", base.trim_end_matches('/'));
-
-        if !params.keyword.is_empty() {
-            url.push_str(&format!("&wd={}", params.keyword));
-        }
-        if let Some(t) = params.type_id {
-            url.push_str(&format!("&t={}", t));
-        }
-        url.push_str(&format!("&pg={}", params.page));
-
-        // 分页参数：优先使用源配置，默认 pagesize=20
+        // ac=list 只返回轻量字段（不含封面），分类/首页浏览改用 ac=detail
+        let action = if params.full { "detail" } else { "list" };
         let (ps_param, ps_val) = match config {
-            Some(cfg) if !cfg.page_size_param.is_empty() => (cfg.page_size_param, cfg.default_page_size),
+            Some(cfg) if !cfg.page_size_param.is_empty() => {
+                (cfg.page_size_param, cfg.default_page_size)
+            }
             _ => ("pagesize", 20),
         };
-        url.push_str(&format!("&{}={}", ps_param, ps_val));
 
-        // 筛选参数（不支持的源会自动忽略）
+        let mut pairs: Vec<(&str, String)> = vec![("ac", action.to_string())];
+        if !params.keyword.is_empty() {
+            pairs.push(("wd", params.keyword.clone()));
+        }
+        if let Some(t) = params.type_id {
+            pairs.push(("t", t.to_string()));
+        }
+        pairs.push(("pg", params.page.to_string()));
+        pairs.push((ps_param, ps_val.to_string()));
         if let Some(ref a) = params.area {
             if !a.is_empty() {
-                url.push_str(&format!("&area={}", a));
+                pairs.push(("area", a.clone()));
             }
         }
         if let Some(y) = params.year {
-            url.push_str(&format!("&year={}", y));
+            pairs.push(("year", y.to_string()));
         }
 
-        url
+        crate::mapping::build_api_url(base, &pairs)
     }
 
     fn build_detail_urls(&self, base: &str, video_id: &str) -> Vec<String> {
-        let base = base.trim_end_matches('/');
-        vec![
-            // Pattern 1: 标准格式
-            format!("{}/?ac=detail&ids={}", base, video_id),
-            // Pattern 2: 无尾部斜杠
-            format!("{}?ac=detail&ids={}", base, video_id),
-        ]
+        // 与列表接口共用 URL 构建，兼容源自带 ?ac=list 的写法
+        vec![crate::mapping::build_api_url(
+            base,
+            &[
+                ("ac", "detail".to_string()),
+                ("ids", video_id.to_string()),
+            ],
+        )]
     }
 }

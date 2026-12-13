@@ -8,18 +8,17 @@ mod danmaku_cache;
 mod detail;
 mod mapping;
 mod models;
+mod park;
 mod parser;
 mod proxy;
 mod search;
 mod source_handlers;
 mod sources;
 
-use std::time::Instant;
-
-use client::{CLIENT, DANMAKU_CLIENT};
+use client::DANMAKU_CLIENT;
 use models::DanmuItem;
 use parser::{extract_episode_num, urlencode};
-use sources::{collect_sources, SourceStatus};
+use sources::collect_sources;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // 命令：视频代理端口
@@ -135,40 +134,87 @@ fn check_proxy_mode() -> ProxyModeInfo {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// 命令：源连通性检测
+// 代理可用性判定（供 Hentai-Park 源门控使用）
+//
+// AI 短剧站均需代理，故统一判断“用户是否开启了代理”。命中任一即视为开启：
+//   1. 环境变量 HTTP(S)_PROXY
+//   2. 虚拟网卡 TUN（Clash/Surge/V2Ray 的 TUN 模式）
+//   3. macOS 系统代理配置（Clash「系统代理」模式不回写环境变量，需读 scutil）
 // ═══════════════════════════════════════════════════════════════════════════════
 
-#[tauri::command]
-async fn check_sources() -> Vec<SourceStatus> {
-    let mut all = collect_sources().await;
-    let mut seen = std::collections::HashSet::new();
-    all.retain(|s| seen.insert(s.url.clone()));
-
-    let mut out = Vec::new();
-    for src in &all {
-        let t0 = Instant::now();
-        let url = format!("{}/?ac=list&t=1&pg=1", src.url.trim_end_matches('/'));
-        let reachable = CLIENT
-            .get(&url)
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
-        eprintln!(
-            "[check] {} ({}) reachable={}, {}ms",
-            src.name,
-            url,
-            reachable,
-            t0.elapsed().as_millis()
-        );
-        out.push(SourceStatus {
-            name: src.name.clone(),
-            url: src.url.clone(),
-            reachable,
-            latency_ms: t0.elapsed().as_millis() as u64,
-        });
+#[cfg(target_os = "macos")]
+fn scutil_proxy_output() -> Option<String> {
+    // App 可能以精简 PATH 启动，优先用绝对路径，避免找不到 scutil
+    for bin in ["/usr/sbin/scutil", "scutil"] {
+        if let Ok(output) = std::process::Command::new(bin).arg("--proxy").output() {
+            if output.status.success() {
+                return Some(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+        }
     }
-    out
+    None
+}
+
+/// 解析系统代理配置：返回（是否启用代理, 可用于 reqwest 的代理地址）。
+///
+/// 仅 macOS 有系统级代理读取通道（`scutil --proxy`）；其它平台依赖环境变量，
+/// reqwest 会自动读取，故返回 (false, None)。
+#[cfg(target_os = "macos")]
+fn system_proxy_config() -> (bool, Option<String>) {
+    let Some(text) = scutil_proxy_output() else {
+        return (false, None);
+    };
+    let field = |key: &str| {
+        text.lines().find_map(|line| {
+            let line = line.trim();
+            if line.starts_with(key) {
+                line.split_once(':').map(|(_, v)| v.trim().to_string())
+            } else {
+                None
+            }
+        })
+    };
+    let on = |key: &str| field(key).as_deref() == Some("1");
+    let enabled = on("HTTPEnable") || on("HTTPSEnable") || on("SOCKSEnable");
+    // reqwest 仅接受 http 代理；优先 HTTPS，其次 HTTP（Clash 两者同时开启）
+    let url = if on("HTTPSEnable") {
+        match (field("HTTPSProxy"), field("HTTPSPort")) {
+            (Some(host), Some(port)) => Some(format!("http://{host}:{port}")),
+            _ => None,
+        }
+    } else if on("HTTPEnable") {
+        match (field("HTTPProxy"), field("HTTPPort")) {
+            (Some(host), Some(port)) => Some(format!("http://{host}:{port}")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    (enabled, url)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_proxy_config() -> (bool, Option<String>) {
+    (false, None)
+}
+
+/// 是否检测到代理（环境变量 / TUN / macOS 系统代理）。
+pub(crate) fn proxy_is_enabled() -> bool {
+    let has_env = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false));
+    let has_tun = detect_tun_proxy();
+    let (has_system, url) = system_proxy_config();
+    let enabled = has_env || has_tun || has_system;
+    eprintln!(
+        "[proxy] env={has_env} tun={has_tun} system={has_system} url={url:?} => {enabled}"
+    );
+    enabled
+}
+
+/// 可供 reqwest 直接使用的系统代理地址（无则 None）。
+pub(crate) fn system_proxy_url() -> Option<String> {
+    system_proxy_config().1
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -181,10 +227,10 @@ async fn fetch_categories() -> Vec<categories::CatDisplayItem> {
     categories::build_mapping(&sources).await
 }
 
-/// 获取指定一级分类的二级分类列表（本地映射表，不请求网络）
+/// 获取指定一级分类的二级分类列表（按分类名查询，不请求网络）
 #[tauri::command]
-async fn fetch_subcategories(parent_type_id: i32) -> Vec<categories::SubCategoryItem> {
-    categories::get_subcategories(parent_type_id)
+async fn fetch_subcategories(category_name: String) -> Vec<categories::SubCategoryItem> {
+    categories::get_subcategories(&category_name)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -445,14 +491,18 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             search::search_video,
             detail::get_video_detail,
-            detail::fetch_source_detail,
             get_proxy_port,
             prefetch_media,
             check_proxy_mode,
-            check_sources,
             fetch_categories,
             fetch_subcategories,
             fetch_danmaku,
+            park::park_list_sources,
+            park::park_proxy_available,
+            park::park_search,
+            park::park_feed,
+            park::park_detail,
+            park::park_videos,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

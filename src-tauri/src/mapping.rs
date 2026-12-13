@@ -23,6 +23,48 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use std::collections::HashMap;
+use url::Url;
+
+// ─── URL 构建 ─────────────────────────────────────────────────────────────
+
+/// 由 URL 自身管理的查询参数（其余查询参数会原样保留）
+const MANAGED_QUERY_KEYS: &[&str] = &[
+    "ac", "wd", "t", "pg", "pagesize", "limit", "area", "year",
+];
+
+/// 统一构建采集接口 URL。
+///
+/// 有些源在配置里自带 `?ac=list`（甚至中文域名），直接字符串拼接会拼出
+/// `...?ac=list/?ac=detail` 这种坏地址。这里先解析 URL、清掉由我们控制的
+/// 参数，再统一追加，兼容各种写法。
+pub fn build_api_url(base: &str, pairs: &[(&str, String)]) -> String {
+    let trimmed = base.trim_end_matches('/');
+    let Ok(mut url) = Url::parse(trimmed) else {
+        let query = pairs
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join("&");
+        return format!("{}?{}", trimmed, query);
+    };
+
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !MANAGED_QUERY_KEYS.contains(&k.as_ref()))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    url.set_query(None);
+    {
+        let mut query = url.query_pairs_mut();
+        for (k, v) in &kept {
+            query.append_pair(k, v);
+        }
+        for (k, v) in pairs {
+            query.append_pair(k, v);
+        }
+    }
+    url.to_string()
+}
 
 // ─── 核心分类 ──────────────────────────────────────────────────────────────
 //
@@ -81,7 +123,7 @@ pub struct SourceConfig {
 
 // ─── 搜索 URL 参数 ────────────────────────────────────────────────────────
 
-/// 搜索请求参数（已 URL 编码），用于构建下游源的 API URL
+/// 搜索请求参数（原始值，由 build_api_url 统一做 URL 编码）
 /// 各源处理器（SourceHandler）接收此统一结构，转换为平台特有 URL
 pub struct SearchUrlParams {
     pub keyword: String,
@@ -89,6 +131,9 @@ pub struct SearchUrlParams {
     pub page: i32,
     pub area: Option<String>,
     pub year: Option<i32>,
+    /// true = 使用 ac=detail 拉取完整字段（含封面），用于首页/分类浏览；
+    /// 关键词搜索部分源不支持 detail+wd，走 ac=list 再由后端补封面。
+    pub full: bool,
 }
 
 // ─── 父子分类层级映射表 ────────────────────────────────────────────────

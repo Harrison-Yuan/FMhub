@@ -22,6 +22,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex as TokioMutex, Notify};
 use url::Url;
 
+use base64::prelude::{Engine, BASE64_STANDARD};
+
 /// 全局代理用 HTTP 客户端（no_proxy 绕过系统代理）
 static PROXY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -59,12 +61,6 @@ pub fn shutdown() {
 /// 获取代理端口
 pub fn get_proxy_port() -> Option<u16> {
     PROXY_PORT.get().copied()
-}
-
-/// 构建代理 URL（供其他模块复用）
-#[allow(dead_code)]
-pub fn make_proxy_url(video_url: &str, referer: &str) -> String {
-    proxy_url_for(video_url, referer)
 }
 
 // ── 分片缓存（内存 LRU） ──
@@ -162,8 +158,14 @@ fn cache_store(key: String, entry: CacheEntry) {
     }
 }
 
-fn cache_key(target: &str, referer: &str, range: Option<&str>) -> String {
-    format!("{}\n{}\n{}", target, referer, range.unwrap_or(""))
+fn cache_key(target: &str, referer: &str, hdr: Option<&str>, range: Option<&str>) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        target,
+        referer,
+        hdr.unwrap_or(""),
+        range.unwrap_or("")
+    )
 }
 
 async fn serve_cached(writer: &mut OwnedWriteHalf, entry: &CacheEntry) -> std::io::Result<()> {
@@ -185,7 +187,7 @@ fn urlencoding(s: &str) -> String {
 }
 
 /// 把任意 CDN URL 包成代理地址
-fn proxy_url_for(target: &str, referer: &str) -> String {
+fn proxy_url_for(target: &str, referer: &str, hdr: Option<&str>) -> String {
     // data: / blob: / file: 等非 HTTP 资源不经过代理
     if !target.starts_with("http://") && !target.starts_with("https://") {
         return target.to_string();
@@ -194,12 +196,65 @@ fn proxy_url_for(target: &str, referer: &str) -> String {
     if port == 0 {
         return target.to_string();
     }
-    format!(
+    let mut out = format!(
         "http://127.0.0.1:{}/proxy?url={}&ref={}",
         port,
         urlencoding(target),
         urlencoding(referer)
-    )
+    );
+    if let Some(extra) = hdr {
+        if !extra.is_empty() {
+            out.push_str("&hdr=");
+            out.push_str(&urlencoding(extra));
+        }
+    }
+    out
+}
+
+/// 解析 `hdr` 参数（base64(JSON object<string,string>)）为可注入的请求头。
+///
+/// 用于 Hentai-Park 等需要 CDN 鉴权头的源；对普通源无影响（不传 hdr 即无额外头）。
+fn decode_extra_headers(hdr_b64: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(bytes) = BASE64_STANDARD.decode(hdr_b64.trim()) else {
+        return out;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return out;
+    };
+    let Some(map) = value.as_object() else {
+        return out;
+    };
+    for (raw_key, raw_value) in map {
+        let Some(value) = raw_value.as_str() else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        // 禁止覆盖由代理统一管理 / 传输层的头，防止请求走私
+        if key.is_empty()
+            || key.len() > 64
+            || matches!(
+                key.as_str(),
+                "host"
+                    | "connection"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "accept-encoding"
+                    | "referer"
+                    | "origin"
+            )
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || value.len() > 1024
+            || value.bytes().any(|b| !(32..127).contains(&b))
+        {
+            continue;
+        }
+        out.push((key, value.to_string()));
+    }
+    out
 }
 
 fn origin_of(url: &str) -> String {
@@ -362,7 +417,7 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
 
     // ── 解析查询参数 ──
     let query = path.trim_start_matches("/proxy");
-    let (target, referer) = parse_query(query);
+    let (target, referer, hdr) = parse_query(query);
     let target_url = match target {
         Some(value) => percent_decode(&value),
         None => {
@@ -377,9 +432,19 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
         referer.clone()
     };
     let origin_header = origin_of(&referer_header);
+    let hdr_b64 = hdr.map(|value| percent_decode(&value)).filter(|v| !v.is_empty());
+    let extra_headers = hdr_b64
+        .as_deref()
+        .map(decode_extra_headers)
+        .unwrap_or_default();
     let request_range = get_header(&headers, "range").map(|value| value.to_string());
     let request_if_range = get_header(&headers, "if-range").map(|value| value.to_string());
-    let cache_key_value = cache_key(&target_url, &referer_header, request_range.as_deref());
+    let cache_key_value = cache_key(
+        &target_url,
+        &referer_header,
+        hdr_b64.as_deref(),
+        request_range.as_deref(),
+    );
 
     // ── 命中分片缓存直接返回 ──
     if method == "GET" {
@@ -408,6 +473,10 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
     }
     if let Some(if_range) = request_if_range.as_deref() {
         request = request.header("If-Range", if_range);
+    }
+    // 额外请求头（如 CDN 鉴权 x-cdn-auth / x-cdn-app）
+    for (name, value) in &extra_headers {
+        request = request.header(name.as_str(), value.as_str());
     }
 
     let resp = match request.send().await {
@@ -463,7 +532,7 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
                 return;
             }
         };
-        let rewritten = rewrite_m3u8_urls(&bytes, &final_url, &referer_header);
+        let rewritten = rewrite_m3u8_urls(&bytes, &final_url, &referer_header, hdr_b64.as_deref());
         forwarded.retain(|(name, _)| name != "content-length");
         forwarded.push((
             "content-type".to_string(),
@@ -563,7 +632,7 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
 ///
 /// 这样 hls.js 与系统原生 HLS 的后续请求都会继续走代理，
 /// 不会因为相对路径被解析到 127.0.0.1 而失败，也不会绕过 Referer/Cookie。
-fn rewrite_m3u8_urls(content: &[u8], base: &Url, referer: &str) -> String {
+fn rewrite_m3u8_urls(content: &[u8], base: &Url, referer: &str, hdr: Option<&str>) -> String {
     let text = String::from_utf8_lossy(content);
     let mut out = String::with_capacity(text.len() + 1024);
     for raw in text.lines() {
@@ -573,11 +642,11 @@ fn rewrite_m3u8_urls(content: &[u8], base: &Url, referer: &str) -> String {
             continue;
         }
         if line.trim_start().starts_with('#') {
-            out.push_str(&rewrite_tag_uris(line, base, referer));
+            out.push_str(&rewrite_tag_uris(line, base, referer, hdr));
         } else {
             let uri = line.trim();
             match base.join(uri) {
-                Ok(abs) => out.push_str(&proxy_url_for(abs.as_str(), referer)),
+                Ok(abs) => out.push_str(&proxy_url_for(abs.as_str(), referer, hdr)),
                 Err(_) => out.push_str(line),
             }
         }
@@ -587,7 +656,7 @@ fn rewrite_m3u8_urls(content: &[u8], base: &Url, referer: &str) -> String {
 }
 
 /// 处理 `#EXT-X-KEY/MAP/MEDIA/PART/...` 里的 `URI="..."` 属性
-fn rewrite_tag_uris(line: &str, base: &Url, referer: &str) -> String {
+fn rewrite_tag_uris(line: &str, base: &Url, referer: &str, hdr: Option<&str>) -> String {
     if !line.contains("URI=") {
         return line.to_string();
     }
@@ -603,7 +672,7 @@ fn rewrite_tag_uris(line: &str, base: &Url, referer: &str) -> String {
                 if let Some(end) = inner.find(quote) {
                     let uri = &inner[..end];
                     match base.join(uri.trim()) {
-                        Ok(abs) => out.push_str(&proxy_url_for(abs.as_str(), referer)),
+                        Ok(abs) => out.push_str(&proxy_url_for(abs.as_str(), referer, hdr)),
                         Err(_) => out.push_str(uri),
                     }
                     out.push(quote);
@@ -623,10 +692,11 @@ fn rewrite_tag_uris(line: &str, base: &Url, referer: &str) -> String {
     out
 }
 
-fn parse_query(query: &str) -> (Option<String>, Option<String>) {
+fn parse_query(query: &str) -> (Option<String>, Option<String>, Option<String>) {
     let query = query.trim_start_matches('?');
     let mut url = None;
     let mut ref_ = None;
+    let mut hdr = None;
     for pair in query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("");
@@ -634,10 +704,11 @@ fn parse_query(query: &str) -> (Option<String>, Option<String>) {
         match key {
             "url" => url = Some(val.to_string()),
             "ref" => ref_ = Some(val.to_string()),
+            "hdr" => hdr = Some(val.to_string()),
             _ => {}
         }
     }
-    (url, ref_)
+    (url, ref_, hdr)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -826,7 +897,7 @@ async fn fetch_cached(url: &str, referer: &str) -> Option<CacheEntry> {
     if looks_like_m3u8(url) {
         return None;
     }
-    let key = cache_key(url, referer, None);
+    let key = cache_key(url, referer, None, None);
     if let Some(entry) = cache_lookup(&key) {
         return Some(entry);
     }

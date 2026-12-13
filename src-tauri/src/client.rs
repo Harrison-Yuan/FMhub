@@ -34,6 +34,34 @@ pub static DANMAKU_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("danmaku Client init failed")
 });
 
+/// Park 插件源专用客户端（尊重系统代理）
+///
+/// Hentai-Park 的 AI 短剧站均标注 vpnHint，需要走代理；
+/// 因此不能用 no_proxy 的 CLIENT，改用与弹幕客户端一致的“尊重系统代理”策略。
+pub static PARK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .http1_only()
+        .pool_max_idle_per_host(8)
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+        .danger_accept_invalid_certs(true);
+
+    // reqwest 只自动读取环境变量代理；macOS「系统代理」模式需显式接上。
+    let has_env_proxy = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false));
+    if !has_env_proxy {
+        if let Some(url) = crate::system_proxy_url() {
+            if let Ok(proxy) = reqwest::Proxy::all(&url) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+
+    builder.build().expect("park Client init failed")
+});
+
 /// 源健康状态
 struct SourceHealth {
     fail_count: u32,

@@ -1,6 +1,6 @@
 [package]
 name = "awesome-zhuiju-desktop"
-version = "0.3.0"
+version = "0.4.0"
 description = "追剧资源桌面端"
 authors = ["you"]
 edition = "2021"
@@ -27,3 +27,15 @@ regex = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 sha2 = "0.10"
 hex = "0.4"
+
+# ── Hentai-Park 官方运行时（仅引擎，无 rusqlite/park-net）──
+rquickjs = "0.14"
+tokio-util = { version = "0.7", features = ["rt"] }
+base64 = "0.22"
+encoding_rs = "0.8"
+getrandom = "0.4"
+thiserror = "2"
+
+# macOS/Android 需要 bindgen 生成 QuickJS 绑定（与上游 park-runtime 一致）
+[target.'cfg(any(target_os = "android", target_vendor = "apple"))'.dependencies]
+rquickjs = { version = "0.14", features = ["bindgen"] }
