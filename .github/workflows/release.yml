@@ -1,0 +1,232 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # 需要重打某个 tag 时，在 Actions 页面手动触发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag，例如 v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: "追剧"
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      # 可选：配置这些 secrets 后自动签名 + 公证
+      SIGN_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+      SIGN_CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
+      NOTARY_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve version from tag
+        id: version
+        run: echo "value=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      # 更新说明：取上一个 tag 到当前 tag 的提交，按类型分组
+      - name: Generate release notes
+        run: |
+          set -euo pipefail
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          SUBJECTS="$RUNNER_TEMP/release-subjects.txt"
+          PREV=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          : > "$SUBJECTS"
+          if [ -n "$PREV" ]; then
+            git log --no-merges --pretty=format:'%s' "${PREV}..${TAG}" \
+              | grep -v -E '^chore\(release\)' > "$SUBJECTS" || true
+          fi
+
+          section() {
+            local title="$1" include="$2" exclude="${3:-}" body
+            if [ -n "$exclude" ]; then
+              body=$(grep -E "$include" "$SUBJECTS" | grep -v -E "$exclude" || true)
+            else
+              body=$(grep -E "$include" "$SUBJECTS" || true)
+            fi
+            body=$(printf '%s\n' "$body" | sed -E '/^$/d; s/^[a-z]+(\([^)]*\))?!?: //; s/^/- /' || true)
+            if [ -n "$body" ]; then
+              printf '### %s\n\n%s\n\n' "$title" "$body"
+            fi
+          }
+
+          {
+            echo "## 更新内容 / What's changed"
+            echo
+            if [ -z "$PREV" ]; then
+              echo "首个版本 / Initial release."
+              echo
+            elif [ ! -s "$SUBJECTS" ]; then
+              echo "没有新的提交记录（重打 tag）/ No new commits (tag rebuilt)."
+              echo
+            else
+              echo "从 \`$PREV\` 到 \`$TAG\` / From \`$PREV\` to \`$TAG\`:"
+              echo
+              section "✨ 新功能 / Features" '^(feat)(\([^)]*\))?!?:'
+              section "🐛 修复 / Fixes" '^(fix)(\([^)]*\))?!?:'
+              section "⚡ 优化 / Improvements" '^(perf|refactor)(\([^)]*\))?!?:'
+              section "📝 其他 / Other" '^[a-z]+(\([^)]*\))?!?:' '^(feat|fix|perf|refactor)(\([^)]*\))?!?:'
+              echo
+            fi
+            cat .github/release-body.md
+          } > "$NOTES"
+          cat "$NOTES"
+
+      # CI 专用配置：版本号取 tag，跳过本地 beforeBuildCommand（前端已单独构建）
+      - name: Prepare CI config
+        run: |
+          printf '{"version":"%s","build":{"beforeBuildCommand":""}}' \
+            "${{ steps.version.outputs.value }}" > "$RUNNER_TEMP/tauri.ci.conf.json"
+          cat "$RUNNER_TEMP/tauri.ci.conf.json"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: macos-arm64
+
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: Configure signing
+        run: |
+          if [ -n "$SIGN_CERT" ]; then
+            {
+              echo "APPLE_CERTIFICATE<<__CERT__"
+              echo "$SIGN_CERT"
+              echo "__CERT__"
+              echo "APPLE_CERTIFICATE_PASSWORD=$SIGN_CERT_PASSWORD"
+              echo "APPLE_SIGNING_IDENTITY=$SIGN_IDENTITY"
+              echo "APPLE_ID=$NOTARY_APPLE_ID"
+              echo "APPLE_PASSWORD=$NOTARY_PASSWORD"
+              echo "APPLE_TEAM_ID=$NOTARY_TEAM_ID"
+              echo "SIGNING_ENABLED=true"
+            } >> "$GITHUB_ENV"
+          else
+            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+            echo "SIGNING_ENABLED=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm build
+
+      # 只构建 .app：Tauri 自带 DMG 脚本依赖 AppleScript 操作 Finder，CI 上易失败
+      - name: Build app
+        working-directory: src-tauri
+        run: |
+          set +e
+          tauri build \
+            --target aarch64-apple-darwin \
+            --bundles app \
+            --config "$RUNNER_TEMP/tauri.ci.conf.json" 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## ❌ Build failed (exit $status)"
+              echo '```'
+              tail -n 120 build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -i -m1 -E "error(\[|:)|failed|panic" build.log \
+              | while IFS= read -r line; do echo "::error title=build.log::${line}"; done
+            exit "$status"
+          fi
+
+      - name: Create DMG
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.value }}"
+          APP_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
+          APP="$APP_DIR/${APP_NAME}.app"
+          OUT="src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
+          STAGE="$(mktemp -d)"
+
+          test -d "$APP" || { echo "::error title=missing app::找不到 $APP"; ls -la "$APP_DIR"; exit 1; }
+          cp -R "$APP" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          mkdir -p "$OUT"
+
+          hdiutil create \
+            -volname "Zhuiju" \
+            -srcfolder "$STAGE" \
+            -fs HFS+ \
+            -format UDZO \
+            -ov \
+            "$OUT/Zhuiju_${VERSION}_aarch64.dmg"
+
+          rm -rf "$STAGE"
+          ls -lh "$OUT"
+
+      - name: Notarize DMG
+        if: env.SIGNING_ENABLED == 'true'
+        run: |
+          set -euo pipefail
+          DMG="$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg | head -1)"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd src-tauri/target/aarch64-apple-darwin/release/bundle/dmg
+          shasum -a 256 ./*.dmg > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: 追剧 ${{ env.TAG }}
+          draft: false
+          prerelease: false
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/SHA256SUMS-macos.txt
