@@ -1,0 +1,276 @@
+name: Release Android TV
+
+# 与 macOS / Windows 发版共用同一个 tag：推 v* 就顺带产出可直接侧载进电视盒子的 APK。
+on:
+  push:
+    tags:
+      - "v*"
+  # 只想重打 APK 时，在 Actions 页面手动触发
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 tag，例如 v0.6.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: "FM"
+  # 桌面端 identifier 含连字符（历史原因，改了会丢老用户的数据目录），
+  # Android 包名不允许连字符，因此这里单独覆盖，只作用于 APK 构建。
+  ANDROID_PKG: "com.bqyuan.fm"
+
+jobs:
+  android:
+    name: Android TV (APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - name: Resolve version from tag
+        id: version
+        run: echo "value=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Export NDK_HOME
+        run: |
+          set -euo pipefail
+          if [ -n "${NDK_HOME:-}" ]; then
+            echo "NDK_HOME already set: $NDK_HOME"
+          elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          else
+            latest="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)"
+            echo "NDK_HOME=$latest" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_HOME=$latest" >> "$GITHUB_ENV"
+          fi
+          ls -d "${NDK_HOME:-$ANDROID_HOME"/ndk/*} || {
+            echo "::error title=no ndk::找不到 Android NDK，无法交叉编译 Rust"
+            exit 1
+          }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: android-arm
+
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Android build config
+        run: |
+          printf '{"identifier":"%s"}' "$ANDROID_PKG" > "$RUNNER_TEMP/tauri.android.conf.json"
+          cat "$RUNNER_TEMP/tauri.android.conf.json"
+
+      # 有持久化 keystore 就用它（用户可以覆盖安装升级），否则退回 debug 签名
+      - name: Prepare signing
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/fm-release.keystore"
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$KS"
+            chmod 600 "$KS"
+            echo "FM_KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+            echo "FM_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "FM_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGNING=persistent" >> "$GITHUB_ENV"
+            echo "✅ 使用仓库 secret 中的正式签名"
+          else
+            echo "SIGNING=debug" >> "$GITHUB_ENV"
+            echo "::warning title=临时签名::未配置 ANDROID_KEYSTORE_BASE64，本次为 debug 签名；换正式签名前用户需先卸载旧版。跑一次「Android Keystore Setup」工作流即可生成。"
+          fi
+
+      - name: Init Android project
+        working-directory: src-tauri
+        run: tauri android init --apk --config "$RUNNER_TEMP/tauri.android.conf.json"
+
+      # 三处必须打的补丁：明文流量（本地视频代理走 http://127.0.0.1）、
+      # 电视桌面入口（LEANBACK）、正式签名（模板默认用 debug key）
+      - name: Patch generated Android project
+        run: |
+          set -euo pipefail
+          GRADLE=src-tauri/gen/android/app/build.gradle.kts
+          MANIFEST=src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          test -f "$GRADLE" && test -f "$MANIFEST"
+
+          if grep -q 'usesCleartextTraffic' "$GRADLE"; then
+            sed -i 's|\(usesCleartextTraffic"\] = "\)false|\1true|' "$GRADLE"
+          else
+            printf '\nandroid {\n  defaultConfig {\n    manifestPlaceholders["usesCleartextTraffic"] = "true"\n  }\n}\n' >> "$GRADLE"
+          fi
+
+          python3 - "$MANIFEST" <<'PY'
+          import sys
+
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+
+          if "usesCleartextTraffic" not in text:
+              text = text.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+          if "android.software.leanback" not in text:
+              text = text.replace(
+                  "<application",
+                  '<uses-feature android:name="android.software.leanback" android:required="false" />\n'
+                  '    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n\n'
+                  "    <application",
+                  1,
+              )
+
+          if "LEANBACK_LAUNCHER" not in text:
+              text = text.replace(
+                  '<category android:name="android.intent.category.LAUNCHER" />',
+                  '<category android:name="android.intent.category.LAUNCHER" />\n'
+                  '                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />',
+                  1,
+              )
+
+          open(path, "w", encoding="utf-8").write(text)
+          PY
+
+          if [ "$SIGNING" = "persistent" ]; then
+            cat >> "$GRADLE" <<'KTS'
+
+          android {
+              signingConfigs {
+                  create("fmRelease") {
+                      storeFile = file(System.getenv("FM_KEYSTORE_PATH") ?: "")
+                      storePassword = System.getenv("FM_KEYSTORE_PASSWORD") ?: ""
+                      keyAlias = System.getenv("FM_KEY_ALIAS") ?: ""
+                      keyPassword = System.getenv("FM_KEYSTORE_PASSWORD") ?: ""
+                  }
+              }
+              buildTypes {
+                  getByName("release") {
+                      signingConfig = signingConfigs.getByName("fmRelease")
+                  }
+              }
+          }
+          KTS
+          fi
+
+          echo "===== AndroidManifest.xml ====="
+          cat "$MANIFEST"
+
+      - name: Build APK
+        working-directory: src-tauri
+        run: |
+          set +e
+          tauri android build \
+            --apk \
+            --target arm64-v8a,armeabi-v7a \
+            --config "$RUNNER_TEMP/tauri.android.conf.json" 2>&1 | tee android-build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## ❌ Android build failed (exit $status)"
+              echo '```'
+              tail -n 150 android-build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -i -m1 -E "error(\[|:)|failed|panic" android-build.log \
+              | while IFS= read -r line; do echo "::error title=android-build.log::${line}"; done
+            exit "$status"
+          fi
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.value }}"
+          OUT="$RUNNER_TEMP/apk"
+          mkdir -p "$OUT"
+          APK_ROOT=src-tauri/gen/android/app/build/outputs/apk
+          echo "===== 构建产物 ====="
+          find "$APK_ROOT" -name '*.apk' -type f | tee "$RUNNER_TEMP/apk-list.txt"
+
+          # universal 包同时含 arm64 与 armv7，盒子只需要下载一个
+          APK="$(grep -m1 'universal.*release.*\.apk' "$RUNNER_TEMP/apk-list.txt" \
+            || grep -m1 'arm64.*release.*\.apk' "$RUNNER_TEMP/apk-list.txt" \
+            || head -1 "$RUNNER_TEMP/apk-list.txt")"
+          test -n "$APK" || { echo "::error title=no apk::没有生成 APK"; exit 1; }
+          echo "选用：$APK"
+
+          TARGET="$OUT/FM_${VERSION}_android.apk"
+          if [[ "$APK" == *"-unsigned.apk" ]]; then
+            if [ -z "${FM_KEYSTORE_PATH:-}" ]; then
+              echo "::error title=unsigned apk::产物未签名且没有配置签名 secret，APK 无法安装"
+              exit 1
+            fi
+            bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+            "$bt/apksigner" sign \
+              --ks "$FM_KEYSTORE_PATH" \
+              --ks-key-alias "$FM_KEY_ALIAS" \
+              --ks-pass "pass:$FM_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$FM_KEYSTORE_PASSWORD" \
+              --out "$TARGET" "$APK"
+          else
+            cp "$APK" "$TARGET"
+          fi
+
+          if [ -n "${FM_KEYSTORE_PATH:-}" ]; then
+            "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$TARGET" || true
+          fi
+          (cd "$OUT" && sha256sum ./*.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
+          ls -lh "$OUT"
+
+      - name: Publish to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/apk"
+          NOTES="电视盒子安装包：下载 \`FM_${{ steps.version.outputs.value }}_android.apk\`，用 U 盘或 \`adb install\` 侧载到盒子（需要允许「未知来源」）。Android 7.0 及以上。"
+          if [ "$SIGNING" = "debug" ]; then
+            NOTES="$NOTES
+
+          ⚠️ 本次为临时（debug）签名，后续换正式签名时需要先卸载旧版本。仓库 Settings → Secrets 配置好 \`ANDROID_KEYSTORE_BASE64\` 后会自动改为正式签名。"
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "FM $TAG" --notes "$NOTES" \
+            || echo "release 已存在（macOS/Windows 任务已创建），直接上传"
+          gh release upload "$TAG" "$OUT"/*.apk "$OUT"/SHA256SUMS-android.txt --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name'

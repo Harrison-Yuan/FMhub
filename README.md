@@ -32,6 +32,7 @@
   <a href="#features">功能</a> ·
   <a href="#screenshots">截图</a> ·
   <a href="#tv-mode">TV 模式</a> ·
+  <a href="#android-tv">Android TV</a> ·
   <a href="#download">下载</a> ·
   <a href="#quick-start">快速开始</a> ·
   <a href="#tech-stack">技术栈</a> ·
@@ -57,6 +58,7 @@
 - **扩展源运行时** — 以 QuickJS 沙箱加载插件脚本接入额外视频源，常驻引擎池复用（冷启动 4.8s → 复用 409ms）
 - **无限滚动** — 分组卡片按页分片渲染，滚动到底自动追加，进入详情时暂停后台翻页
 - **TV 模式** — 一键切换 10-foot 大屏界面，控件放大、卡片自适应栅格；方向键即可完成选片、选集与播放，遥控器按键与键盘等价
+- **Android TV 版** — 电视盒子 APK（arm64 / armv7），首启默认 TV 模式，侧载即用
 - **深色玻璃界面** — 视觉基线对齐 meetra 官网：近黑底、玻璃面板、发丝边与靛蓝品牌渐变
 
 ## 截图
@@ -81,11 +83,12 @@
 
 ## TV 模式
 
-同一份应用内置大屏模式，不区分平台，macOS / Windows 接电视或投影即可使用。
+同一份应用内置大屏模式：桌面端（macOS / Windows）可手动切换，**Android TV 版默认即为 TV 模式**。
 
 **进入方式**
 
-- 侧栏底部「TV 模式」按钮，或按 `T` 切换；选择会写入本地，下次启动自动恢复
+- Android TV（电视盒子）：首启自动进入，无需任何设置
+- 桌面端：侧栏底部「TV 模式」按钮，或按 `T` 切换；选择会写入本地，下次启动自动恢复
 - 网页预览调试可用 `?tv=1` 强制开启
 
 **遥控器 / 键盘映射**
@@ -93,9 +96,9 @@
 | 按键 | 作用 |
 |------|------|
 | 方向键 | 在按钮、卡片、剧集之间移动焦点（按屏幕位置就近选择） |
-| Enter / OK | 确认：打开详情、切换分类、选集、播放 |
+| Enter / OK | 确认：打开详情、切换分类、选集、播放 / 暂停 |
 | Backspace / Esc | 返回上一级 |
-| 方向键（播放中） | 交给播放器：左右快进快退、上下调音量 |
+| 方向键（播放器聚焦时） | 左右 = 快进 / 快退；上下 = 离开播放器去选集（不会把遥控器困在画面里） |
 
 **布局**
 
@@ -105,8 +108,28 @@
 
 **说明**
 
-- 播放开始后播放器接管焦点，避免方向键同时触发页面导航；按 Backspace / Esc 退出返回列表
+- 进入详情后播放器自动接管焦点，左右键即可快进快退；按上下键走到选集 / 线路列表，按 Backspace / Esc 返回列表
 - 输入框内左右键保留光标移动，上下键退出输入框继续导航
+- 用鼠标 / 触屏点过某个控件后，焦点高亮会跟过去，方向键从那里继续
+
+### Android TV（电视盒子）
+
+电视盒子专用 APK 与桌面版一起发布，同一个 Release 里下载 `FM_<version>_android.apk`（universal 包，同时包含 arm64 与 armv7）。
+
+**安装**
+
+1. 下载 APK 到 U 盘，或用电脑 / 手机连线：`adb install FM_<version>_android.apk`
+2. 盒子上通过文件管理器安装，需在「设置 → 安全」里允许**未知来源 / 安装外部应用**
+3. 部分定制桌面（当贝、MBOX 等）需在「我的应用」里找到 FM；原生 Android TV 已注册 LEANBACK 入口，会出现在应用行里
+
+**要求与已知限制**
+
+- Android 7.0（API 24）及以上；Tauri 2 不支持更老的系统，老盒子请用桌面版
+- 依赖系统 WebView（Chrome / WebView APK）提供的视频解码能力，极老固件可能缺少 HLS(MSE) 支持
+- 遥控器的**物理返回键**由系统处理，会直接退出应用；请用应用内的返回入口或 Esc 映射返回列表
+- 电视盒子一般没有可读的系统代理配置，AI 短剧等需要代理的源在盒子上大概率不可用，视频聚合搜索不受影响
+
+**构建方式**：推 `v*` tag 时由 [release-android.yml](.github/workflows/release-android.yml) 自动交叉编译（Rust → `aarch64-linux-android` / `armv7-linux-androideabi`）并用 Gradle 打包。签名密钥跑一次 [android-keystore.yml](.github/workflows/android-keystore.yml) 生成并写入仓库 secrets；未配置时用 debug 临时签名（换正式签名需先卸载旧版）。
 
 ## 下载
 
@@ -116,8 +139,9 @@
 |------|------|
 | macOS（Apple Silicon） | `FM_<version>_aarch64.dmg` |
 | Windows（x64） | `FM_<version>_x64-setup.exe` |
+| Android TV（电视盒子） | `FM_<version>_android.apk` |
 
-- 每个 Release 附带 `SHA256SUMS-macos.txt` / `SHA256SUMS-windows.txt`，可用 `shasum -a 256 -c` 校验。
+- 每个 Release 附带 `SHA256SUMS-macos.txt` / `SHA256SUMS-windows.txt` / `SHA256SUMS-android.txt`，可用 `shasum -a 256 -c` 校验。
 - macOS 未做签名与公证，首次打开如提示「已损坏」，执行：
 
   ```bash
@@ -131,6 +155,7 @@
 
 - macOS 12 及以上，Apple Silicon（M 系列）芯片
 - Windows 10 / 11（x64），需系统自带 WebView2 运行时（Win11 自带，Win10 通常随 Edge 安装）
+- Android TV 盒子 / 手机：Android 7.0（API 24）及以上，arm64 或 armv7
 - 需要能访问视频采集源与视频 CDN 的网络环境
 
 ## 快速开始
@@ -167,7 +192,20 @@ sudo apt-get install -y \
   librsvg2-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 ```
 
-> Release 工作流目前只产出 macOS（aarch64）与 Windows（x64）安装包，Linux 需自行构建。
+> Release 工作流产出 macOS（aarch64）、Windows（x64）与 Android TV（APK），Linux 需自行构建。
+
+**本地打 Android TV APK**（需要 JDK 17、Android SDK + NDK、`ANDROID_HOME` / `NDK_HOME` / `JAVA_HOME`）：
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+pnpm build
+pnpm tauri android init --apk        # 首次会生成 src-tauri/gen/android
+pnpm tauri android build --apk --target arm64-v8a,armeabi-v7a
+# 产物：src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+```
+
+`tauri android init` 不接受带连字符的 identifier，本仓库桌面端标识沿用历史值，因此本地构建需自行覆盖：
+`--config '{"identifier":"com.bqyuan.fm"}'`（CI 已自动处理，含明文流量与 LEANBACK 补丁）。
 
 ## 技术栈
 
@@ -284,10 +322,11 @@ sudo apt-get install -y \
 <details>
 <summary><strong>TV 模式怎么用？需要专门的遥控器吗？</strong></summary>
 
-- 侧栏底部「TV 模式」按钮或按 `T` 切换，选择会记住，下次启动自动恢复
+- 桌面端：侧栏底部「TV 模式」按钮或按 `T` 切换，选择会记住，下次启动自动恢复；Android TV 版首启默认就是 TV 模式
 - 不需要专用遥控器：电视盒子 / 智能电视的遥控器发出的方向键、确认、返回都是标准键盘事件，应用直接识别；蓝牙遥控器、无线键盘同理
-- 播放中方向键交给播放器（快进快退、音量），Backspace 或 Esc 返回列表
+- 播放器聚焦时左右键快进快退，上下键走到选集 / 线路，Backspace 或 Esc 返回列表
 - 窗口较小时建议最大化或全屏使用，栅格会随宽度自动增减列数
+- 电视盒子直接用 Release 里的 `FM_<version>_android.apk` 侧载，见 [Android TV](#android-tv)
 </details>
 
 <details>

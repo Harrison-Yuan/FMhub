@@ -15,10 +15,14 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "charset",
+    "http2",
+] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 quick-xml = { version = "0.36", features = ["serialize"] }
@@ -39,3 +43,15 @@ thiserror = "2"
 # macOS/Android 需要 bindgen 生成 QuickJS 绑定（与上游 park-runtime 一致）
 [target.'cfg(any(target_os = "android", target_vendor = "apple"))'.dependencies]
 rquickjs = { version = "0.14", features = ["bindgen"] }
+
+# TLS 后端按平台拆分：native-tls 在 Android 上没有可用实现，
+# 桌面端保持系统证书链（企业代理/抓包证书仍然可信），安卓走 rustls + 内置根证书。
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+# 单实例插件仅桌面端提供（Cargo 只按 target triple 判断，不能用 cfg(desktop)）
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"

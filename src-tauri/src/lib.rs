@@ -478,9 +478,15 @@ async fn fetch_danmaku_from_workers(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+
+    // 单实例只在桌面端有意义，移动端插件不存在该能力
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}));
+    }
+
+    builder
         .setup(|_app| {
             // 健康状态从磁盘恢复：重启后直接跳过已知死源
             client::load_health_cache();
