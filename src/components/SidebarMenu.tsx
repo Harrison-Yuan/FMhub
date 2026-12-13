@@ -6,6 +6,10 @@ interface Props {
   homeActive: boolean;
   onSelectHome: () => void;
   onSelectCat: (cat: Category) => void;
+  /** 是否检测到代理：决定「AI 短剧」入口是否可用 */
+  parkEnabled: boolean;
+  parkActive: boolean;
+  onSelectPark: () => void;
 }
 
 const CATEGORY_ICONS: Record<string, string> = {
@@ -27,6 +31,9 @@ export function SidebarMenu({
   homeActive,
   onSelectHome,
   onSelectCat,
+  parkEnabled,
+  parkActive,
+  onSelectPark,
 }: Props) {
   return (
     <aside
@@ -154,6 +161,71 @@ export function SidebarMenu({
               </button>
             );
           })}
+        </div>
+
+        {/* 插件源：AI 短剧（需代理，未开代理时置灰 + 锁）*/}
+        <div className="my-3 px-2">
+          <div style={{ height: 1, background: "var(--border)" }} />
+        </div>
+        <div
+          className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider"
+          style={{ color: "var(--text-tertiary)" }}
+        >
+          插件源
+        </div>
+        <div className="flex flex-col gap-1">
+          <button
+            onClick={onSelectPark}
+            className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition-all duration-200"
+            style={{
+              background: parkActive ? "rgba(0,122,255,0.08)" : "transparent",
+              color: parkActive
+                ? "var(--primary)"
+                : parkEnabled
+                  ? "var(--foreground)"
+                  : "var(--text-tertiary)",
+              opacity: parkEnabled ? 1 : 0.6,
+            }}
+            title={parkEnabled ? "AI 短剧" : "需开启代理/VPN 后使用"}
+          >
+            <span
+              className="flex h-7 w-7 items-center justify-center rounded-lg"
+              style={{
+                background: parkActive ? "var(--blue-bg)" : "var(--secondary)",
+              }}
+            >
+              <svg
+                className="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={1.5}
+                  d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm5 15h6m-3-4v4"
+                />
+              </svg>
+            </span>
+            <span className="flex-1">AI 短剧</span>
+            {!parkEnabled && (
+              <svg
+                className="h-3.5 w-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                style={{ color: "var(--text-tertiary)" }}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={1.5}
+                  d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
+                />
+              </svg>
+            )}
+          </button>
         </div>
       </nav>
     </aside>

@@ -12,7 +12,18 @@ interface Props {
   title?: string;
   episodeLabel?: string;
   playKey?: number;
+  /** 需要注入到代理请求的额外头（如 CDN 鉴权） */
+  extraHeaders?: Record<string, string>;
+  /** 播完回调：用于自动连播下一集 */
+  onEnded?: () => void;
+  /** 播放失败（含首帧超时）：上层据此自动换线路 / 换源 */
+  onError?: () => void;
+  /** 用户手动点「重新播放」：上层可重置自动换源的尝试记录 */
+  onRetry?: () => void;
 }
+
+/** 首帧看门狗：超过该时长仍无画面，视为本线路不可用，提前换源 */
+const STALL_TIMEOUT_MS = 12000;
 
 interface DanmuItem {
   text: string;
@@ -20,6 +31,10 @@ interface DanmuItem {
   color: string;
   time: number;
 }
+
+// macOS 的 WKWebView 不支持浏览器 Fullscreen API（screenfull.request 会失败），
+// 因此关掉 Artplayer 的双击全屏，改由 Tauri 窗口全屏接管。
+Artplayer.DBCLICK_FULLSCREEN = false;
 
 function isM3u8(url: string) {
   return url.includes(".m3u8");
@@ -33,11 +48,27 @@ function domain(url: string): string {
   }
 }
 
-function toProxyUrl(port: number, url: string, referer: string) {
+function toProxyUrl(
+  port: number,
+  url: string,
+  referer: string,
+  extraHeaders?: Record<string, string>,
+) {
   if (!port) return url;
-  return `http://127.0.0.1:${port}/proxy?url=${encodeURIComponent(
+  let out = `http://127.0.0.1:${port}/proxy?url=${encodeURIComponent(
     url,
   )}&ref=${encodeURIComponent(referer)}`;
+  if (extraHeaders && Object.keys(extraHeaders).length > 0) {
+    try {
+      const b64 = btoa(
+        unescape(encodeURIComponent(JSON.stringify(extraHeaders))),
+      );
+      out += `&hdr=${encodeURIComponent(b64)}`;
+    } catch {
+      /* 忽略编码失败，退化为不带额外头 */
+    }
+  }
+  return out;
 }
 
 function progressKey(title?: string, episode?: string) {
@@ -95,6 +126,10 @@ export function VideoPlayer({
   title,
   episodeLabel,
   playKey,
+  extraHeaders,
+  onEnded,
+  onError,
+  onRetry,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const artRef = useRef<Artplayer | null>(null);
@@ -104,6 +139,13 @@ export function VideoPlayer({
   titleRef.current = title;
   const epRef = useRef(episodeLabel);
   epRef.current = episodeLabel;
+  // 用 ref 传递回调，避免把它放进 createPlayer 依赖里导致播放器重建
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onRetryRef = useRef(onRetry);
+  onRetryRef.current = onRetry;
 
   const [proxyPort, setProxyPort] = useState<number | null>(null);
   const [tunWarning, setTunWarning] = useState(false);
@@ -123,6 +165,47 @@ export function VideoPlayer({
   const disposedRef = useRef(false);
   const metaHandlerRef = useRef<(() => void) | null>(null);
   const appliedRef = useRef({ url: "", key: -1, retry: -1 });
+  // 自动换源判定：每个地址只报一次失败，出画后即停止看门狗
+  const firstFrameRef = useRef(false);
+  const errorFiredRef = useRef(false);
+  const stallTimerRef = useRef(0);
+
+  // 窗口全屏状态（Tauri 窗口全屏，而非浏览器 Fullscreen API）
+  const isFullscreenRef = useRef(false);
+  const syncFullscreenIconRef = useRef<((fullscreen: boolean) => void) | null>(
+    null,
+  );
+  const unlistenResizeRef = useRef<(() => void) | null>(null);
+
+  /** 切换 Tauri 窗口全屏；失败说明不在 Tauri 环境 */
+  const toggleWindowFullscreen = useCallback(async () => {
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      const next = !(await win.isFullscreen());
+      await win.setFullscreen(next);
+      isFullscreenRef.current = next;
+      syncFullscreenIconRef.current?.(next);
+    } catch (e) {
+      console.error("[fullscreen] 切换全屏失败:", e);
+    }
+  }, []);
+
+  // Esc 先退出全屏，且不触发外层的「退出播放/返回列表」
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !isFullscreenRef.current) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      isFullscreenRef.current = false;
+      syncFullscreenIconRef.current?.(false);
+      import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().setFullscreen(false))
+        .catch(() => undefined);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
 
   // ── 代理端口 & TUN 检测 ──
   useEffect(() => {
@@ -167,6 +250,18 @@ export function VideoPlayer({
       video.removeEventListener("loadedmetadata", metaHandlerRef.current);
       metaHandlerRef.current = null;
     }
+  }, []);
+
+  /**
+   * 上报不可恢复的播放失败：同一地址只报一次，
+   * 由上层决定「换线路 → 换源」，全部失败时保留错误遮罩供手动重试。
+   */
+  const reportError = useCallback(() => {
+    if (disposedRef.current || errorFiredRef.current) return;
+    errorFiredRef.current = true;
+    window.clearTimeout(stallTimerRef.current);
+    setHasError(true);
+    onErrorRef.current?.();
   }, []);
 
   /** 原生 / 普通 MP4 播放：保留 Range 由代理负责 */
@@ -323,14 +418,14 @@ export function VideoPlayer({
             readProgress(activeProgressKeyRef.current),
           );
         } else {
-          setHasError(true);
+          reportError();
         }
       });
 
       hls.attachMedia(video);
       hls.loadSource(src);
     },
-    [applyQuality, clearMetaHandler, playDirect],
+    [applyQuality, clearMetaHandler, playDirect, reportError],
   );
 
   /** 创建唯一的 Artplayer 实例（之后只换源，不重建） */
@@ -418,20 +513,60 @@ export function VideoPlayer({
         if (plugin) danmukuRef.current = plugin;
       });
 
-      // ── 全屏：拦截 Artplayer 内置全屏，改为 Tauri 桌面原生全屏 ──
-      art.on("fullscreen", async (state) => {
-        if (state) {
-          art.fullscreen = false;
-          try {
-            const { getCurrentWindow } = await import("@tauri-apps/api/window");
-            const win = getCurrentWindow();
-            const isFullscreen = await win.isFullscreen();
-            await win.setFullscreen(!isFullscreen);
-          } catch {
-            /* 非 Tauri 环境静默失败 */
-          }
-        }
+      // 出画即认定本线路可用，撤销首帧看门狗
+      const markAlive = () => {
+        firstFrameRef.current = true;
+        window.clearTimeout(stallTimerRef.current);
+      };
+      art.on("video:playing", markAlive);
+      art.on("video:canplay", markAlive);
+
+      // ── 全屏：去掉依赖浏览器 Fullscreen API 的内置按钮，改用 Tauri 窗口全屏 ──
+      const syncIcon = (fullscreen: boolean) => {
+        const btn = (art.controls as Record<string, HTMLElement | undefined>)
+          .windowFullscreen;
+        if (!btn) return;
+        btn.innerHTML = fullscreen
+          ? art.icons.fullscreenOff.outerHTML
+          : art.icons.fullscreenOn.outerHTML;
+        btn.setAttribute("aria-label", fullscreen ? "退出全屏" : "全屏");
+      };
+      syncFullscreenIconRef.current = syncIcon;
+
+      if (art.controls.fullscreen) art.controls.remove("fullscreen");
+      if (art.controls.fullscreenWeb) art.controls.remove("fullscreenWeb");
+      art.controls.add({
+        name: "windowFullscreen",
+        position: "right",
+        index: 70,
+        html: art.icons.fullscreenOn.outerHTML,
+        tooltip: "全屏",
+        click: () => void toggleWindowFullscreen(),
       });
+      art.on("dblclick", () => void toggleWindowFullscreen());
+
+      // 同步系统侧触发的全屏变化（绿色按钮、Esc、系统手势）
+      import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => {
+          const win = getCurrentWindow();
+          const sync = () =>
+            win
+              .isFullscreen()
+              .then((value) => {
+                isFullscreenRef.current = value;
+                syncIcon(value);
+              })
+              .catch(() => undefined);
+          void sync();
+          win
+            .onResized(() => void sync())
+            .then((unlisten) => {
+              unlistenResizeRef.current?.();
+              unlistenResizeRef.current = unlisten;
+            })
+            .catch(() => undefined);
+        })
+        .catch(() => undefined);
 
       // ── 播放/暂停只保存进度，不再清空缓冲、不再 mute 音频 ──
       art.on("pause", () => saveProgress(true));
@@ -439,6 +574,8 @@ export function VideoPlayer({
       art.on("video:ended", () => {
         if (switchingRef.current) return;
         clearProgress(activeProgressKeyRef.current);
+        // 交给上层决定是否连播下一集
+        onEndedRef.current?.();
       });
 
       // ── 错误回退：原生 → hls.js；hls.js 已在 attachHls 内回退原生 ──
@@ -461,10 +598,10 @@ export function VideoPlayer({
           );
           return;
         }
-        setHasError(true);
+        reportError();
       });
     },
-    [attachHls, saveProgress],
+    [attachHls, reportError, saveProgress, toggleWindowFullscreen],
   );
 
   // ── 换源：只更新同一个播放器 ──
@@ -472,7 +609,7 @@ export function VideoPlayer({
     if (!url || proxyPort === null) return;
     const ref = referer || domain(url);
     const isHls = isM3u8(url);
-    const src = toProxyUrl(proxyPort, url, ref);
+    const src = toProxyUrl(proxyPort, url, ref, extraHeaders);
     const key = progressKey(titleRef.current, epRef.current);
     const sameSource = appliedRef.current.url === url;
     const isRetry = appliedRef.current.retry !== retryCount;
@@ -487,6 +624,16 @@ export function VideoPlayer({
     currentSrcRef.current = src;
     activeProgressKeyRef.current = key;
     lastSaveRef.current = 0;
+
+    // 新地址重新计时，并重新允许一次失败上报
+    firstFrameRef.current = false;
+    errorFiredRef.current = false;
+    window.clearTimeout(stallTimerRef.current);
+    stallTimerRef.current = window.setTimeout(() => {
+      if (disposedRef.current || firstFrameRef.current) return;
+      console.warn("[player] 首帧超时，交给上层自动换线路/换源");
+      reportError();
+    }, STALL_TIMEOUT_MS);
 
     const art = artRef.current;
     if (art && (!sameSource || resumeAt === 0)) {
@@ -538,7 +685,7 @@ export function VideoPlayer({
       switchingRef.current = false;
     }, 1200);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, referer, playKey, proxyPort, retryCount, title, episodeLabel]);
+  }, [url, referer, playKey, proxyPort, retryCount, title, episodeLabel, extraHeaders]);
 
   // ── 窗口隐藏：停止拉流并暂停；恢复时续播 ──
   useEffect(() => {
@@ -564,7 +711,20 @@ export function VideoPlayer({
   useEffect(() => {
     return () => {
       disposedRef.current = true;
+      window.clearTimeout(stallTimerRef.current);
       switchingRef.current = false;
+      unlistenResizeRef.current?.();
+      unlistenResizeRef.current = null;
+      syncFullscreenIconRef.current = null;
+      // 离开播放器时退出窗口全屏，避免把列表页留在全屏状态
+      if (isFullscreenRef.current) {
+        isFullscreenRef.current = false;
+        import("@tauri-apps/api/window")
+          .then(({ getCurrentWindow }) =>
+            getCurrentWindow().setFullscreen(false),
+          )
+          .catch(() => undefined);
+      }
       saveProgress(true);
       const video = artRef.current?.video as HTMLVideoElement | undefined;
       if (video) clearMetaHandler(video);
@@ -665,11 +825,12 @@ export function VideoPlayer({
             className="text-[15px] font-medium"
             style={{ color: "rgba(255,255,255,0.6)" }}
           >
-            播放失败，请重试或切换其他资源
+            已自动尝试过其他线路，仍未播放成功
           </p>
           <button
             onClick={() => {
               setHasError(false);
+              onRetryRef.current?.();
               setRetryCount((count) => count + 1);
             }}
             className="flex items-center gap-2 rounded-xl px-5 py-2.5 text-[14px] font-semibold transition-all duration-200 active:scale-[0.95]"

@@ -1,10 +1,4 @@
-import { type ClassValue, clsx } from "clsx";
-import { twMerge } from "tailwind-merge";
 import { SOURCE_NAME_MAP, type VideoItem } from "../types";
-
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
 
 /** 标题标准化：去空格、转小写、去标点，用于去重比较 */
 export function normalizeTitle(title: string): string {
@@ -14,15 +8,159 @@ export function normalizeTitle(title: string): string {
     .toLowerCase();
 }
 
-/** 合并增量搜索结果（去重：按 normalized title，保留先到者） */
+/** 合并增量搜索结果（按「源 + id」去重，保留不同源的同一部片） */
 export function mergeSearchResults(
   existing: VideoItem[],
   incoming: VideoItem[],
 ): VideoItem[] {
-  const seen = new Set(existing.map((i) => normalizeTitle(i.title)));
-  const fresh = incoming.filter((i) => !seen.has(normalizeTitle(i.title)));
+  const seen = new Set(
+    existing.map((i) => `${i.source.api_url}|${i.id}`),
+  );
+  const fresh = incoming.filter(
+    (i) => !seen.has(`${i.source.api_url}|${i.id}`),
+  );
   if (fresh.length === 0) return existing;
   return [...existing, ...fresh];
+}
+
+// ─── 按标题聚合 ─────────────────────────────────────────────────────────────
+//
+// 同一部片在多个采集源都会出现（海报一模一样）。列表里铺 5 张同样的卡会
+// 消耗注意力，也会让用户不知道该点哪个源。这里按标准化标题聚合成一张卡，
+// 详情页再让用户切换来源。
+
+export interface TitleGroup {
+  key: string;
+  title: string;
+  poster: string;
+  year: string;
+  area: string;
+  remark: string;
+  /** 同一部片在不同源的条目，按集数从多到少排序 */
+  candidates: VideoItem[];
+}
+
+/** 候选源排序权重：集数 > 热度 > 评分 */
+function candidateWeight(item: VideoItem): number {
+  return (
+    (item.episodes?.length ?? 0) * 1_000_000 +
+    (item.hits ?? 0) * 1_000 +
+    (item.score ?? 0)
+  );
+}
+
+/** 把扁平结果按标题聚合，保留全部候选源 */
+export function groupByTitle(items: VideoItem[]): TitleGroup[] {
+  const map = new Map<string, TitleGroup>();
+
+  for (const item of items) {
+    const key = normalizeTitle(item.title);
+    if (!key) continue;
+
+    const group = map.get(key);
+    if (!group) {
+      map.set(key, {
+        key,
+        title: item.title,
+        poster: item.poster,
+        year: item.year,
+        area: item.area,
+        remark: item.remark,
+        candidates: [item],
+      });
+      continue;
+    }
+
+    group.candidates.push(item);
+    if (!group.poster && item.poster) group.poster = item.poster;
+    if (!group.year && item.year) group.year = item.year;
+    if (!group.area && item.area) group.area = item.area;
+    if (!group.remark && item.remark) group.remark = item.remark;
+  }
+
+  const groups = Array.from(map.values());
+  for (const group of groups) {
+    group.candidates.sort((a, b) => candidateWeight(b) - candidateWeight(a));
+    const best = group.candidates[0];
+    // 用集数最多的那条的标题与备注展示，避免出现「更新至 3 集」这类旧信息
+    group.title = best.title;
+    group.remark = best.remark || group.remark;
+    if (best.poster) group.poster = best.poster;
+  }
+  return groups;
+}
+
+/** 搜索结果的组级相关性排序：完全匹配 > 前缀 > 包含 > 无关，同档再按标题接近程度 */
+export function sortGroupsByQuery(
+  groups: TitleGroup[],
+  query: string,
+): TitleGroup[] {
+  const q = normalizeTitle(query);
+  if (!q) return groups;
+  const rank = (key: string) => {
+    if (key === q) return 0;
+    if (key.startsWith(q)) return 1;
+    if (key.includes(q)) return 2;
+    return 3;
+  };
+  return [...groups].sort((a, b) => {
+    const diff = rank(a.key) - rank(b.key);
+    if (diff !== 0) return diff;
+    return a.key.length - b.key.length;
+  });
+}
+
+// ─── 最近观看 ───────────────────────────────────────────────────────────────
+//
+// 记录「看了哪部片、哪一集」，首页顶部据此提供继续观看入口。
+// 只存重新打开详情所需的最小信息（源 api + 视频 id + 集数标签）。
+
+export interface RecentEntry {
+  title: string;
+  poster: string;
+  id: string;
+  apiUrl: string;
+  sourceName: string;
+  episode: string;
+  /** 最近一次播放的时间戳 */
+  at: number;
+}
+
+const RECENT_KEY = "mediafree:recent";
+const RECENT_LIMIT = 12;
+
+export function readRecent(): RecentEntry[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecent(entry: Omit<RecentEntry, "at">): void {
+  try {
+    const rest = readRecent().filter(
+      (item) => !(item.apiUrl === entry.apiUrl && item.id === entry.id),
+    );
+    const next = [{ ...entry, at: Date.now() }, ...rest].slice(0, RECENT_LIMIT);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
+}
+
+export function removeRecent(apiUrl: string, id: string): void {
+  try {
+    const next = readRecent().filter(
+      (item) => !(item.apiUrl === apiUrl && item.id === id),
+    );
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
 }
 
 /** 获取来源的中文显示名 */

@@ -1,32 +1,54 @@
-import { useEffect, useRef, useState } from "react";
-import type { VideoItem, Category } from "../types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Category } from "../types";
 import { CORE_CATEGORIES } from "../types";
-import { fetchCategories, searchVideo } from "../lib/api";
-import { posterFallbackStyle } from "../lib/utils";
+import { fetchCategories, fetchSubcategories, searchCategory, searchVideo, parkProxyAvailable, parkListSources, type ParkSourceInfo } from "../lib/api";
+import {
+  posterFallbackStyle,
+  groupByTitle,
+  normalizeTitle,
+  readRecent,
+  removeRecent,
+  type TitleGroup,
+  type RecentEntry,
+} from "../lib/utils";
 import { SidebarMenu } from "./SidebarMenu";
 import { SearchBar } from "./SearchBar";
-import { CategoryFilter } from "./CategoryFilter";
 import { ProxiedImg } from "./ProxiedImg";
+import { ParkView } from "./ParkView";
+import {
+  Chip,
+  EmptyState,
+  GroupGrid,
+  SectionHint,
+  SectionTitle,
+  Sentinel,
+  SkeletonGrid,
+  mergeGroups,
+} from "./BrowseParts";
+import { toast } from "./Toast";
 
 interface Props {
   query: string;
   onQueryChange: (q: string) => void;
-  onSearch: (q: string, typeId?: number) => void;
+  onSearch: (q: string) => void;
   onHome: () => void;
   searching: boolean;
   searched: boolean;
-  results: VideoItem[];
+  groups: TitleGroup[];
+  groupCount: number;
   sourcesTotal: number;
   sourcesResponding: number;
-  currentTypeId?: number;
-  onSelectItem: (item: VideoItem) => void;
+  onSelectGroup: (group: TitleGroup, resumeEpisode?: string) => void;
   loadMore: () => void;
   hasMore: boolean;
+  /** 详情层打开时为 true：暂停后台翻页，避免在看片时继续拉数据 */
+  paused?: boolean;
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// SearchView
-// ═══════════════════════════════════════════════════════════════════════
+/** 左侧固定的核心分类：只保留用户真正会逛的类目，其余交给搜索 */
+// 短剧资源与国产剧在各采集源里高度混杂，无法可靠区分，
+// 因此不再单列「短剧」，其内容并入电视剧。
+const FIXED_CATEGORY_NAMES = ["电影", "电视剧", "综艺", "动漫"];
 
 export function SearchView({
   query,
@@ -35,131 +57,234 @@ export function SearchView({
   onHome,
   searching,
   searched,
-  results,
+  groups,
+  groupCount,
   sourcesTotal,
   sourcesResponding,
-  currentTypeId,
-  onSelectItem,
+  onSelectGroup,
   loadMore,
   hasMore,
+  paused = false,
 }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
-  const catReqId = useRef(0); // 分类请求计数器，用于丢弃过期响应
+  const catReqId = useRef(0);
 
-  // ── Sidebar / browse state ──
+  // ── Sidebar ──
   const [categories, setCategories] = useState<Category[]>(CORE_CATEGORIES);
   const [activeCat, setActiveCat] = useState<Category | null>(null);
-  const [activeL2TypeId, setActiveL2TypeId] = useState<number | null>(null);
-  const [activeArea, setActiveArea] = useState<string | null>(null);
-  const [activeYear, setActiveYear] = useState<number | null>(null);
   const [homeActive, setHomeActive] = useState(true);
-  const [homeResults, setHomeResults] = useState<VideoItem[]>([]);
+
+  // ── 首页 ──
+  const [recent, setRecent] = useState<RecentEntry[]>([]);
+  const [homeGroups, setHomeGroups] = useState<TitleGroup[]>([]);
   const [homeLoading, setHomeLoading] = useState(true);
   const [homePage, setHomePage] = useState(1);
   const [homeHasMore, setHomeHasMore] = useState(true);
-  const [catResults, setCatResults] = useState<VideoItem[]>([]);
+
+  // ── 分类浏览 ──
+  const [subcats, setSubcats] = useState<Array<{ type_name: string }>>([]);
+  const [activeSub, setActiveSub] = useState<string | null>(null);
+  const [catGroups, setCatGroups] = useState<TitleGroup[]>([]);
   const [catLoading, setCatLoading] = useState(false);
-  const [catSearched, setCatSearched] = useState(false);
   const [catPage, setCatPage] = useState(1);
   const [catHasMore, setCatHasMore] = useState(true);
+  /** 「全部」聚合视图里每个子分类已翻到第几页 */
+  const aggPagesRef = useRef<Record<string, number>>({});
 
+  // ── AI 短剧（Hentai-Park 插件源，需代理）──
+  const [parkEnabled, setParkEnabled] = useState<boolean | null>(null);
+  const [parkActive, setParkActive] = useState(false);
+  const [parkSources, setParkSources] = useState<ParkSourceInfo[]>([]);
+  const [parkLoading, setParkLoading] = useState(false);
+  const [parkFailed, setParkFailed] = useState(false);
+  /** 插件源内搜索词：与其他分类一致，搜索框在当前视图内生效 */
+  const [parkQuery, setParkQuery] = useState("");
+  /** 是否已在后台预热过引擎 */
+  const parkWarmedRef = useRef(false);
+
+  // ── 固定分类：从后端结果中挑核心 5 类，取不到就用本地兜底 ──
   useEffect(() => {
-    fetchCategories().then(setCategories);
+    fetchCategories()
+      .then((list) => {
+        const picked: Category[] = [];
+        for (const name of FIXED_CATEGORY_NAMES) {
+          const hit = list.find(
+            (c) => c.type_pid === 0 && c.type_name === name,
+          );
+          if (hit) picked.push(hit);
+        }
+        if (picked.length >= 3) setCategories(picked);
+      })
+      .catch(() => undefined);
   }, []);
 
-  // ── 首页自动加载热门内容 ──
-  // 策略：调用 ac=list 不传关键字和分类，API 返回全站最新内容（跨分类）
-  // 支持无限滚动翻页
+  // ── 代理检测：决定 AI 短剧入口是否可用；窗口聚焦时复查（代理开关实时生效）──
   useEffect(() => {
+    let alive = true;
+    const refresh = async () => {
+      const ok = await parkProxyAvailable();
+      if (!alive) return;
+      setParkEnabled(ok);
+      if (!ok) setParkActive(false);
+      // 检测到代理就在后台预热各源引擎（首次调用需初始化 QuickJS，
+      // 提前做掉可让用户进入「AI 短剧」时几乎立刻看到内容）
+      if (ok && !parkWarmedRef.current) {
+        parkWarmedRef.current = true;
+        parkListSources().then((list) => {
+          if (!alive || list.length === 0) return;
+          setParkSources(list);
+        });
+      }
+    };
+    refresh();
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── 首页：最近观看 + 最近更新 ──
+  /** 浏览类查询：等所有源都回报，避免只显示最快那个源的内容 */
+  const searchBrowse = (page: number) =>
+    searchVideo("", undefined, page, undefined, undefined, undefined, true);
+
+  const loadHome = () => {
+    setRecent(readRecent());
     setHomeLoading(true);
     setHomePage(1);
     setHomeHasMore(true);
-    searchVideo("", undefined, 1)
+    searchBrowse(1)
       .then((result) => {
-        setHomeResults(result.items);
+        setHomeGroups(groupByTitle(result.items));
         setHomeHasMore(result.items.length >= 20);
       })
-      .catch(() => setHomeResults([]))
+      .catch(() => setHomeGroups([]))
       .finally(() => setHomeLoading(false));
+  };
+
+  useEffect(() => {
+    setRecent(readRecent());
+    // 从详情返回时 App 仍保留搜索结果，无需重复拉首页
+    if (!searched) loadHome();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── 快捷键：⌘/Ctrl + K 聚焦搜索框 ──
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
   const handleHomeClick = () => {
     setHomeActive(true);
     setActiveCat(null);
-    setActiveL2TypeId(null);
-    setActiveArea(null);
-    setActiveYear(null);
-    onHome(); // 重置父级搜索状态，确保首页正常渲染
-    // 重新加载首页内容
-    setHomeLoading(true);
-    setHomePage(1);
-    setHomeHasMore(true);
-    searchVideo("", undefined, 1)
-      .then((result) => {
-        setHomeResults(result.items);
-        setHomeHasMore(result.items.length >= 20);
-      })
-      .catch(() => setHomeResults([]))
-      .finally(() => setHomeLoading(false));
+    setActiveSub(null);
+    setParkActive(false);
+    setParkQuery("");
+    onHome();
+    loadHome();
+  };
+
+  // ── AI 短剧：未开代理时给出引导；已开代理则进入插件源页 ──
+  const loadParkSources = async () => {
+    setParkLoading(true);
+    setParkFailed(false);
+    try {
+      const list = await parkListSources();
+      setParkSources(list);
+      setParkFailed(list.length === 0);
+    } catch {
+      setParkSources([]);
+      setParkFailed(true);
+    } finally {
+      setParkLoading(false);
+    }
+  };
+
+  const handleParkClick = () => {
+    if (!parkEnabled) {
+      toast("AI 短剧需要先开启代理/VPN", "info");
+      return;
+    }
+    setHomeActive(false);
+    setActiveCat(null);
+    setActiveSub(null);
+    setParkQuery("");
+    setParkActive(true);
+    onHome();
+    // 后台已预热过就直接用缓存，避免重复初始化与闪屏
+    if (parkSources.length === 0) loadParkSources();
+  };
+
+  // ── 点击分类：按分类名查询（后端翻译成每个源自己的 type_id） ──
+  // 多数采集源的一级分类本身不挂片子，只挂在叶子分类下，
+  // 所以「全部」= 并发聚合各二级分类，并支持继续往下翻页。
+  const loadAggregate = async (names: string[], reset: boolean) => {
+    if (reset) aggPagesRef.current = {};
+    const requests = names.slice(0, 10).map((name) => {
+      const page = reset ? 1 : (aggPagesRef.current[name] ?? 1) + 1;
+      aggPagesRef.current[name] = page;
+      return searchCategory(name, page, true).catch(() => null);
+    });
+    const settled = await Promise.all(requests);
+    const items = settled.flatMap((r) => r?.items ?? []);
+    const hasMore = settled.some((r) => (r?.items.length ?? 0) >= 20);
+    return { items, hasMore };
   };
 
   const handleCatClick = async (cat: Category) => {
     const reqId = ++catReqId.current;
     setHomeActive(false);
+    setParkActive(false);
+    setParkQuery("");
     setActiveCat(cat);
-    setActiveL2TypeId(null); // 切换一级分类时重置二级筛选
-    setActiveArea(null);
-    setActiveYear(null);
-    setCatResults([]); // 清空旧结果，触发骨架屏加载状态
+    setActiveSub(null);
+    setSubcats([]);
+    setCatGroups([]);
     setCatLoading(true);
-    setCatSearched(true);
     setCatPage(1);
     setCatHasMore(true);
-    onHome(); // 重置父级搜索状态，确保分类浏览正常渲染
-    try {
-      // 使用分类名作为关键字搜索全站（不限制 type_id），兼容各平台不同的分类映射
-      const r = await searchVideo(cat.type_name, undefined, 1);
-      if (catReqId.current !== reqId) return; // 过期响应，丢弃
-      setCatResults(r.items);
-      setCatHasMore(r.items.length >= 20);
-    } catch {
-      if (catReqId.current !== reqId) return;
-      setCatResults([]);
-      setCatHasMore(false);
-    } finally {
-      if (catReqId.current === reqId) setCatLoading(false);
-    }
-  };
-
-  /** 执行分类浏览搜索（合并二级分类/地区/年份等筛选条件） */
-  const doCatSearch = async (
-    _l2TypeId: number | null,
-    area: string | null,
-    year: number | null,
-  ) => {
-    const reqId = ++catReqId.current;
-    if (!activeCat) return;
-    setCatLoading(true);
-    setCatSearched(true);
-    setCatPage(1);
-    setCatHasMore(true);
+    aggPagesRef.current = {};
     onHome();
+
+    let subs: Array<{ type_name: string }> = [];
     try {
-      // 使用分类名 + 可选筛选条件，不限制 type_id 以兼容各平台
-      const r = await searchVideo(
-        activeCat.type_name,
-        undefined,
-        1,
-        area ?? undefined,
-        year ?? undefined,
-      );
-      if (catReqId.current !== reqId) return;
-      setCatResults(r.items);
-      setCatHasMore(r.items.length >= 20);
+      subs = await fetchSubcategories(cat.type_name);
+    } catch {
+      subs = [];
+    }
+    if (catReqId.current !== reqId) return;
+    setSubcats(subs);
+
+    try {
+      if (subs.length > 0) {
+        const { items, hasMore } = await loadAggregate(
+          subs.map((s) => s.type_name),
+          true,
+        );
+        if (catReqId.current !== reqId) return;
+        setCatGroups(groupByTitle(items));
+        setCatHasMore(hasMore);
+      } else {
+        const r = await searchCategory(cat.type_name, 1, true);
+        if (catReqId.current !== reqId) return;
+        setCatGroups(groupByTitle(r.items));
+        setCatHasMore(r.items.length >= 20);
+      }
     } catch {
       if (catReqId.current === reqId) {
-        setCatResults([]);
+        setCatGroups([]);
         setCatHasMore(false);
       }
     } finally {
@@ -167,94 +292,139 @@ export function SearchView({
     }
   };
 
-  /** 二级分类筛选回调 */
-  const handleL2Select = (l2TypeId: number | null) => {
-    setActiveL2TypeId(l2TypeId);
-    doCatSearch(l2TypeId, activeArea, activeYear);
+  const handleSubClick = async (subName: string | null) => {
+    if (!activeCat) return;
+    const reqId = ++catReqId.current;
+    setActiveSub(subName);
+    setCatGroups([]);
+    setCatLoading(true);
+    setCatPage(1);
+    setCatHasMore(true);
+    try {
+      if (subName === null && subcats.length > 0) {
+        const { items, hasMore } = await loadAggregate(
+          subcats.map((s) => s.type_name),
+          true,
+        );
+        if (catReqId.current !== reqId) return;
+        setCatGroups(groupByTitle(items));
+        setCatHasMore(hasMore);
+      } else {
+        const name = subName ?? activeCat.type_name;
+        const r = await searchCategory(name, 1, true);
+        if (catReqId.current !== reqId) return;
+        setCatGroups(groupByTitle(r.items));
+        setCatHasMore(r.items.length >= 20);
+      }
+    } catch {
+      if (catReqId.current === reqId) {
+        setCatGroups([]);
+        setCatHasMore(false);
+      }
+    } finally {
+      if (catReqId.current === reqId) setCatLoading(false);
+    }
   };
 
-  /** 地区筛选回调 */
-  const handleAreaSelect = (area: string | null) => {
-    setActiveArea(area);
-    doCatSearch(activeL2TypeId, area, activeYear);
-  };
-
-  /** 年份筛选回调 */
-  const handleYearSelect = (year: number | null) => {
-    setActiveYear(year);
-    doCatSearch(activeL2TypeId, activeArea, year);
-  };
-
-  // ── 首页加载更多 ──
   const loadMoreHome = () => {
-    if (homeLoading) return;
-    const nextPage = homePage + 1;
-    setHomePage(nextPage);
+    if (homeLoading || !homeHasMore) return;
+    const next = homePage + 1;
+    setHomePage(next);
     setHomeLoading(true);
-    searchVideo("", undefined, nextPage)
-      .then((result) => {
-        setHomeResults((prev) => [...prev, ...result.items]);
-        setHomeHasMore(result.items.length >= 20);
+    searchBrowse(next)
+      .then((r) => {
+        setHomeGroups((prev) =>
+          mergeGroups(prev, groupByTitle(r.items)),
+        );
+        setHomeHasMore(r.items.length >= 20);
       })
       .catch(() => setHomeHasMore(false))
       .finally(() => setHomeLoading(false));
   };
 
-  // ── 分类浏览加载更多 ──
   const loadMoreCat = () => {
-    if (catLoading || !activeCat) return;
-    const nextPage = catPage + 1;
-    setCatPage(nextPage);
+    if (catLoading || !activeCat || !catHasMore) return;
     setCatLoading(true);
-    searchVideo(activeCat.type_name, activeCat.type_id, nextPage)
-      .then((result) => {
-        setCatResults((prev) => [...prev, ...result.items]);
-        setCatHasMore(result.items.length >= 20);
+
+    const names = subcats.map((s) => s.type_name);
+    // 「全部」视图：每个子分类各往下翻一页，再合并
+    if (!activeSub && names.length > 0) {
+      loadAggregate(names, false)
+        .then(({ items, hasMore }) => {
+          setCatGroups((prev) => mergeGroups(prev, groupByTitle(items)));
+          setCatHasMore(hasMore);
+        })
+        .catch(() => setCatHasMore(false))
+        .finally(() => setCatLoading(false));
+      return;
+    }
+
+    const name = activeSub ?? activeCat.type_name;
+    const next = catPage + 1;
+    setCatPage(next);
+    searchCategory(name, next, true)
+      .then((r) => {
+        setCatGroups((prev) => mergeGroups(prev, groupByTitle(r.items)));
+        setCatHasMore(r.items.length >= 20);
       })
       .catch(() => setCatHasMore(false))
       .finally(() => setCatLoading(false));
   };
 
-  // ── Infinite scroll ──
+  // ── 无限滚动 ──
+  const view = useMemo<"search" | "home" | "cat" | "park">(() => {
+    if (searched || searching) return "search";
+    if (parkActive) return "park";
+    if (activeCat) return "cat";
+    return "home";
+  }, [searched, searching, parkActive, activeCat]);
+
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el) return;
-    // 根据当前视图决定用哪个 hasMore 和加载函数
-    const isHomeView = homeActive && !activeCat && !searched && !searching;
-    const isCatView = !!activeCat && !searched && !searching;
-    let activeHasMore: boolean;
-    let activeLoader: () => void;
-    if (isHomeView) {
-      activeHasMore = homeHasMore;
-      activeLoader = loadMoreHome;
-    } else if (isCatView) {
-      activeHasMore = catHasMore;
-      activeLoader = loadMoreCat;
-    } else {
-      activeHasMore = hasMore;
-      activeLoader = loadMore;
-    }
-    if (!activeHasMore) return;
+    if (!el || paused) return;
+    const hasMoreForView =
+      view === "search" ? hasMore : view === "cat" ? catHasMore : homeHasMore;
+    if (!hasMoreForView) return;
+    const loader =
+      view === "search" ? loadMore : view === "cat" ? loadMoreCat : loadMoreHome;
     const observer = new IntersectionObserver(
       ([entry]) => {
-        if (entry.isIntersecting) activeLoader();
+        if (entry.isIntersecting) loader();
       },
       { rootMargin: "400px" },
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [
-    hasMore,
-    loadMore,
-    homeHasMore,
-    catHasMore,
-    homeActive,
-    activeCat,
-    searched,
-    searching,
-    loadMoreHome,
-    loadMoreCat,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, hasMore, catHasMore, homeHasMore, catPage, homePage, paused]);
+
+  const openRecent = (entry: RecentEntry) => {
+    const pseudo: TitleGroup = {
+      key: normalizeTitle(entry.title),
+      title: entry.title,
+      poster: entry.poster,
+      year: "",
+      area: "",
+      remark: "",
+      candidates: [
+        {
+          id: entry.id,
+          title: entry.title,
+          poster: entry.poster,
+          remark: "",
+          description: "",
+          source: { name: entry.sourceName, api_url: entry.apiUrl },
+          episodes: [],
+          source_groups: [],
+          hits: 0,
+          score: 0,
+          year: "",
+          area: "",
+        },
+      ],
+    };
+    onSelectGroup(pseudo, entry.episode || undefined);
+  };
 
   return (
     <div
@@ -264,25 +434,34 @@ export function SearchView({
       <SidebarMenu
         categories={categories}
         activeCat={activeCat}
-        homeActive={homeActive}
+        homeActive={homeActive && view === "home"}
         onSelectHome={handleHomeClick}
         onSelectCat={handleCatClick}
+        parkEnabled={parkEnabled === true}
+        parkActive={view === "park"}
+        onSelectPark={handleParkClick}
       />
 
-      {/* ── Right panel ── */}
       <main className="flex flex-1 flex-col overflow-hidden">
-        {/* Search bar at top */}
-        <div className="flex items-center gap-4 px-6 py-4">
+        {/* ── 顶部：搜索 + 源状态 ── */}
+        <div className="flex items-center gap-4 px-8 pb-2 pt-5">
           <SearchBar
             inputRef={inputRef}
             query={query}
             onQueryChange={onQueryChange}
-            onSearch={() => onSearch(query)}
+            onSearch={() => {
+              // 插件源视图内搜索＝在该源里搜，与其他分类「当前范围内搜索」的直觉一致
+              if (view === "park") {
+                setParkQuery(query.trim());
+                return;
+              }
+              setParkActive(false);
+              onSearch(query);
+            }}
           />
-          {/* Source health */}
           {(searched || searching) && (
             <div
-              className="hidden items-center gap-2 text-[12px] sm:flex shrink-0"
+              className="hidden shrink-0 items-center gap-2 text-[12px] sm:flex"
               style={{ color: "var(--text-tertiary)" }}
             >
               <span
@@ -296,264 +475,232 @@ export function SearchView({
                       sourcesResponding > 0 ? "var(--green)" : "var(--red)",
                   }}
                 />
-                {sourcesResponding}/{sourcesTotal}
+                {sourcesResponding}/{sourcesTotal} 源
               </span>
             </div>
           )}
         </div>
 
-        {/* ── 多维筛选（在搜索栏下方，仅在一级分类选中时显示） ── */}
-        {activeCat && !searched && !searching && (
-          <CategoryFilter
-            parentTypeId={activeCat.type_id}
-            activeL2={activeL2TypeId}
-            onL2Select={handleL2Select}
-            activeArea={activeArea}
-            onAreaSelect={handleAreaSelect}
-            activeYear={activeYear}
-            onYearSelect={handleYearSelect}
-          />
-        )}
-
-        {/* ── Content area ── */}
         <div className="flex-1 overflow-y-auto">
-          {/* ── Initial / Home (no search, no category selected) ── */}
-          {!searched &&
-            !searching &&
-            !currentTypeId &&
-            homeActive &&
-            !activeCat && (
-              <>
-                <div className="flex items-center gap-3 px-6 pb-3 pt-2">
-                  <h2
-                    className="text-[18px] font-bold tracking-tight"
-                    style={{ color: "var(--foreground)" }}
-                  >
-                    热门推荐
-                  </h2>
-                </div>
-                <div className="px-6 pb-8">
-                  {homeLoading && homeResults.length === 0 ? (
-                    <SkeletonGrid />
-                  ) : homeResults.length > 0 ? (
-                    <>
-                      <ResultGrid items={homeResults} onSelect={onSelectItem} />
-                      {/* Infinite scroll sentinel */}
-                      <div
-                        ref={sentinelRef}
-                        className="mt-8 flex items-center justify-center pb-12"
-                      >
-                        {homeHasMore ? (
-                          <div
-                            className="flex items-center gap-2 text-[12px]"
-                            style={{ color: "var(--text-tertiary)" }}
-                          >
-                            <span
-                              className="inline-flex h-2 w-2 animate-pulse rounded-full"
-                              style={{ background: "var(--primary)" }}
-                            />
-                            加载更多...
-                          </div>
-                        ) : homeResults.length > 0 ? (
-                          <span
-                            className="text-[12px]"
-                            style={{ color: "var(--text-tertiary)" }}
-                          >
-                            已显示全部 {homeResults.length} 条
-                          </span>
-                        ) : null}
-                      </div>
-                    </>
-                  ) : (
-                    <EmptyState />
-                  )}
-                </div>
-              </>
-            )}
+          {/* ═══ 搜索 ═══ */}
+          {view === "search" && (
+            <section className="px-8 py-4">
+              {searching && (
+                <>
+                  <SectionHint text="正在搜索全部片源..." />
+                  <SkeletonGrid />
+                </>
+              )}
 
-          {/* ── Category results (browse) ── */}
-          {activeCat && !searched && !searching && (
-            <>
-              <div className="flex items-center gap-3 px-6 pb-3 pt-2">
+              {!searching && groups.length > 0 && (
+                <>
+                  <SectionHint
+                    text={`找到 ${groupCount} 部作品`}
+                    extra={`来自 ${sourcesResponding}/${sourcesTotal} 个片源${
+                      query ? ` · “${query}”` : ""
+                    }`}
+                  />
+                  <GroupGrid groups={groups} onSelect={onSelectGroup} />
+                  <Sentinel
+                    ref={sentinelRef}
+                    hasMore={hasMore}
+                    loaded={groups.length}
+                    unit="部"
+                  />
+                </>
+              )}
+
+              {!searching && searched && groups.length === 0 && (
+                <EmptyState
+                  title="没有找到相关结果"
+                  hint="换个片名试试，片名越短命中率越高"
+                />
+              )}
+            </section>
+          )}
+
+          {/* ═══ 首页 ═══ */}
+          {view === "home" && (
+            <section className="pb-10">
+              {recent.length > 0 && (
+                <>
+                  <SectionTitle title="继续观看" className="px-8 pt-3" />
+                  <div className="scrollbar-none flex gap-4 overflow-x-auto px-8 pb-2">
+                    {recent.map((entry) => (
+                      <div
+                        key={`${entry.apiUrl}-${entry.id}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openRecent(entry)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") openRecent(entry);
+                        }}
+                        className="group w-[132px] shrink-0 cursor-pointer text-left"
+                      >
+                        <div
+                          className="relative overflow-hidden rounded-xl"
+                          style={{ aspectRatio: "3/4" }}
+                        >
+                          <div
+                            className="absolute inset-0 flex items-center justify-center"
+                            style={posterFallbackStyle(entry.title)}
+                          >
+                            <span className="text-3xl font-bold text-white/90">
+                              {entry.title.charAt(0)}
+                            </span>
+                          </div>
+                          {entry.poster && (
+                            <ProxiedImg
+                              src={entry.poster}
+                              alt={entry.title}
+                              title={entry.title}
+                              className="absolute inset-0 h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                            />
+                          )}
+                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 to-transparent px-2 pb-1.5 pt-6">
+                            <span className="text-[11px] font-medium text-white/90">
+                              {entry.episode || "继续播放"}
+                            </span>
+                          </div>
+                          {/* 悬停可移除，不用去设置里清历史 */}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeRecent(entry.apiUrl, entry.id);
+                              setRecent(readRecent());
+                            }}
+                            className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity duration-200 group-hover:opacity-100 hover:bg-black/75"
+                            title="从继续观看移除"
+                            aria-label={`移除 ${entry.title}`}
+                          >
+                            <svg
+                              className="h-3 w-3"
+                              fill="none"
+                              stroke="currentColor"
+                              viewBox="0 0 24 24"
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                strokeWidth={2.2}
+                                d="M6 18L18 6M6 6l12 12"
+                              />
+                            </svg>
+                          </button>
+                        </div>
+                        <p
+                          className="mt-2 truncate text-[13px] font-medium group-hover:text-[var(--primary)]"
+                          style={{ color: "var(--foreground)" }}
+                        >
+                          {entry.title}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <SectionTitle
+                title="最近更新"
+                hint="按作品聚合，同片多源只显示一次"
+                className="px-8 pt-4"
+              />
+              <div className="px-8">
+                {homeLoading && homeGroups.length === 0 ? (
+                  <SkeletonGrid />
+                ) : homeGroups.length > 0 ? (
+                  <>
+                    <GroupGrid groups={homeGroups} onSelect={onSelectGroup} />
+                    <Sentinel
+                      ref={sentinelRef}
+                      hasMore={homeHasMore}
+                      loaded={homeGroups.length}
+                      unit="部"
+                    />
+                  </>
+                ) : (
+                  <EmptyState
+                    title="暂时没有拉取到内容"
+                    hint="检查网络后，点左上角「首页」重试"
+                  />
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* ═══ 分类 ═══ */}
+          {view === "cat" && activeCat && (
+            <section className="px-8 py-4">
+              <div className="mb-1 flex items-baseline gap-3">
                 <h2
-                  className="text-[18px] font-bold tracking-tight"
+                  className="text-[22px] font-bold tracking-tight"
                   style={{ color: "var(--foreground)" }}
                 >
                   {activeCat.type_name}
-                  {activeL2TypeId &&
-                    categories.find((c) => c.type_id === activeL2TypeId) && (
-                      <span
-                        className="ml-2 text-[14px] font-normal"
-                        style={{ color: "var(--text-tertiary)" }}
-                      >
-                        /{" "}
-                        {
-                          categories.find((c) => c.type_id === activeL2TypeId)
-                            ?.type_name
-                        }
-                      </span>
-                    )}
                 </h2>
-                {catSearched && !catLoading && (
+                {!catLoading && (
                   <span
                     className="text-[13px]"
                     style={{ color: "var(--text-tertiary)" }}
                   >
-                    {catResults.length} 条结果
+                    {catGroups.length} 部
                   </span>
                 )}
               </div>
-              <div className="px-6 pb-8">
-                {catLoading && catResults.length === 0 ? (
-                  <SkeletonGrid />
-                ) : catResults.length > 0 ? (
-                  <>
-                    <ResultGrid items={catResults} onSelect={onSelectItem} />
-                    {/* Infinite scroll sentinel */}
-                    <div
-                      ref={sentinelRef}
-                      className="mt-8 flex items-center justify-center pb-12"
-                    >
-                      {catHasMore ? (
-                        <div
-                          className="flex items-center gap-2 text-[12px]"
-                          style={{ color: "var(--text-tertiary)" }}
-                        >
-                          <span
-                            className="inline-flex h-2 w-2 animate-pulse rounded-full"
-                            style={{ background: "var(--primary)" }}
-                          />
-                          加载更多...
-                        </div>
-                      ) : catResults.length > 0 ? (
-                        <span
-                          className="text-[12px]"
-                          style={{ color: "var(--text-tertiary)" }}
-                        >
-                          已显示全部 {catResults.length} 条
-                        </span>
-                      ) : null}
-                    </div>
-                  </>
-                ) : (
-                  <EmptyState />
-                )}
-              </div>
-            </>
-          )}
 
-          {/* ── Search results ── */}
-          {(searched || searching || currentTypeId) && (
-            <div className="px-6 py-4">
-              {/* Meta bar */}
-              {!searching && results.length > 0 && (
-                <div className="mb-4 flex flex-wrap items-center gap-3">
-                  <span
-                    className="badge-premium"
-                    style={{
-                      background: "var(--blue-bg)",
-                      color: "var(--blue)",
-                    }}
+              {/* 二级分类 chips：唯一保留的依赖筛选 */}
+              {subcats.length > 0 && (
+                <div className="mb-5 mt-3 flex flex-wrap gap-2">
+                  <Chip
+                    active={activeSub === null}
+                    onClick={() => handleSubClick(null)}
                   >
-                    {results.length} 条结果
-                  </span>
-                  <span
-                    className="text-[13px]"
-                    style={{ color: "var(--text-tertiary)" }}
-                  >
-                    来自 {sourcesResponding}/{sourcesTotal} 个片源
-                  </span>
-                  {query && (
-                    <span
-                      className="text-[13px]"
-                      style={{ color: "var(--text-tertiary)" }}
+                    全部
+                  </Chip>
+                  {subcats.map((sub) => (
+                    <Chip
+                      key={sub.type_name}
+                      active={activeSub === sub.type_name}
+                      onClick={() => handleSubClick(sub.type_name)}
                     >
-                      · 关键词 “{query}”
-                    </span>
-                  )}
+                      {sub.type_name}
+                    </Chip>
+                  ))}
                 </div>
               )}
 
-              {/* Searching skeleton */}
-              {searching && (
+              {catLoading && catGroups.length === 0 ? (
+                <SkeletonGrid />
+              ) : catGroups.length > 0 ? (
                 <>
-                  <div
-                    className="mb-4 flex items-center gap-2 text-[13px]"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <span
-                      className="inline-flex h-2 w-2 animate-pulse rounded-full"
-                      style={{ background: "var(--primary)" }}
-                    />
-                    正在搜索中...
-                  </div>
-                  <SkeletonGrid />
-                </>
-              )}
-
-              {/* Results grid */}
-              {!searching && results.length > 0 && (
-                <>
-                  <ResultGrid items={results} onSelect={onSelectItem} />
-                  {/* Infinite scroll sentinel */}
-                  <div
+                  <GroupGrid groups={catGroups} onSelect={onSelectGroup} />
+                  <Sentinel
                     ref={sentinelRef}
-                    className="mt-8 flex items-center justify-center pb-12"
-                  >
-                    {hasMore ? (
-                      <span
-                        className="text-[12px]"
-                        style={{ color: "var(--text-tertiary)" }}
-                      />
-                    ) : (
-                      <span
-                        className="text-[12px]"
-                        style={{ color: "var(--text-tertiary)" }}
-                      >
-                        已显示全部 {results.length} 条结果
-                      </span>
-                    )}
-                  </div>
+                    hasMore={catHasMore}
+                    loaded={catGroups.length}
+                    unit="部"
+                  />
                 </>
+              ) : (
+                <EmptyState
+                  title="这个分类暂时没有内容"
+                  hint="换个分类看看，或直接搜索片名"
+                />
               )}
-
-              {/* Empty search */}
-              {!searching && searched && results.length === 0 && (
-                <div className="flex flex-col items-center justify-center py-24">
-                  <div
-                    className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl"
-                    style={{ background: "var(--secondary)" }}
-                  >
-                    <svg
-                      className="h-6 w-6"
-                      style={{ color: "var(--text-tertiary)" }}
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth={1.5}
-                        d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-                      />
-                    </svg>
-                  </div>
-                  <p
-                    className="mb-1 text-lg font-semibold"
-                    style={{ color: "var(--foreground)" }}
-                  >
-                    没有找到相关结果
-                  </p>
-                  <p
-                    className="text-[14px]"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    试试更短的关键词，或换个分类浏览
-                  </p>
-                </div>
-              )}
-            </div>
+            </section>
+          )}
+          {/* ═══ AI 短剧（插件源，需代理）═══ */}
+          {view === "park" && (
+            <ParkView
+              sources={parkSources}
+              loading={parkLoading}
+              failed={parkFailed}
+              onRetry={loadParkSources}
+              onSelectGroup={onSelectGroup}
+              searchQuery={parkQuery}
+              onClearSearch={() => setParkQuery("")}
+              paused={paused}
+            />
           )}
         </div>
       </main>
@@ -562,134 +709,6 @@ export function SearchView({
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// Sub-components
+// 子组件（浏览类共享部件见 ./BrowseParts.tsx）
 // ═══════════════════════════════════════════════════════════════════════
 
-function SkeletonGrid() {
-  return (
-    <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-      {Array.from({ length: 10 }).map((_, i) => (
-        <div key={i} className="space-y-3">
-          <div
-            className="skeleton-shimmer w-full rounded-2xl"
-            style={{ aspectRatio: "3/4" }}
-          />
-          <div className="space-y-2 px-1">
-            <div className="skeleton-shimmer h-4 w-3/4 rounded-lg" />
-            <div className="skeleton-shimmer h-3 w-1/2 rounded-lg" />
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function ResultGrid({
-  items,
-  onSelect,
-}: {
-  items: VideoItem[];
-  onSelect: (item: VideoItem) => void;
-}) {
-  return (
-    <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 stagger-enter">
-      {items.map((item) => (
-        <button
-          key={`${item.source.name}-${item.id}`}
-          onClick={() => onSelect(item)}
-          className="group w-full text-left"
-        >
-          <div className="card-result">
-            <div
-              className="relative overflow-hidden"
-              style={{ aspectRatio: "3/4" }}
-            >
-              <div
-                className="absolute inset-0 flex items-center justify-center"
-                style={posterFallbackStyle(item.title)}
-              >
-                <span className="text-4xl font-bold tracking-tight text-white/90">
-                  {item.title.charAt(0)}
-                </span>
-              </div>
-              {item.poster && (
-                <ProxiedImg
-                  src={item.poster}
-                  alt={item.title}
-                  title={item.title}
-                  className="absolute inset-0 h-full w-full object-cover transition-all duration-500 group-hover:scale-105"
-                />
-              )}
-              <div className="absolute left-2 top-2 z-10">
-                <span className="badge-source">{item.source.name}</span>
-              </div>
-              {item.remark && (
-                <div className="absolute right-2 top-2 z-10">
-                  <span
-                    className="rounded-full px-2 py-0.5 text-[11px] font-semibold text-white"
-                    style={{
-                      background: "rgba(0,0,0,0.5)",
-                      backdropFilter: "blur(8px)",
-                    }}
-                  >
-                    {item.remark}
-                  </span>
-                </div>
-              )}
-              <div className="absolute inset-0 bg-gradient-to-t from-black/30 via-transparent to-transparent opacity-0 transition-opacity duration-300 group-hover:opacity-100" />
-            </div>
-            <div className="space-y-1 p-3">
-              <p
-                className="text-[14px] font-semibold leading-snug line-clamp-2 group-hover:text-[var(--primary)] transition-colors duration-200"
-                style={{ color: "var(--foreground)" }}
-              >
-                {item.title}
-              </p>
-              <p
-                className="text-[12px]"
-                style={{ color: "var(--text-tertiary)" }}
-              >
-                {item.source.name}
-              </p>
-            </div>
-          </div>
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function EmptyState() {
-  return (
-    <div className="flex flex-col items-center justify-center py-24">
-      <div
-        className="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl"
-        style={{ background: "var(--secondary)" }}
-      >
-        <svg
-          className="h-6 w-6"
-          style={{ color: "var(--text-tertiary)" }}
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth={1.5}
-            d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-          />
-        </svg>
-      </div>
-      <p
-        className="mb-1 text-lg font-semibold"
-        style={{ color: "var(--foreground)" }}
-      >
-        没有找到相关内容
-      </p>
-      <p className="text-[14px]" style={{ color: "var(--text-secondary)" }}>
-        换个分类试试
-      </p>
-    </div>
-  );
-}

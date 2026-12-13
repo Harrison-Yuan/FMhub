@@ -2,17 +2,53 @@ import { useState, useEffect, useRef } from "react";
 import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
 import { prefetchMedia } from "../lib/api";
-import type { VideoDetail, EpisodeItem } from "../types";
-import { getSourceDisplayName } from "../lib/utils";
+import type { VideoDetail, EpisodeItem, VideoItem } from "../types";
+import { cleanEpisodeLabel, getSourceDisplayName } from "../lib/utils";
 import { ProxiedImg } from "./ProxiedImg";
+import { toast } from "./Toast";
+
+const AUTO_NEXT_KEY = "mediafree:auto-next";
 
 interface Props {
   detail: VideoDetail;
+  /** 当前选中的剧集标识地址（采集源即可播放地址；插件源为 park:// 标记） */
   playing: string | null;
-  onPlay: (url: string) => void;
+  /** 实际播放地址；未提供时取 playing（采集源的常规路径） */
+  videoUrl?: string | null;
+  videoReferer?: string;
+  videoHeaders?: Record<string, string>;
+  /** 插件源正在解析真实播放地址 */
+  videoResolving?: boolean;
+  /** 同一部片在不同来源的候选，用于切换播放来源 */
+  candidates: VideoItem[];
+  activeItem: VideoItem;
+  /** 从「继续观看」进入时指定的集数标签 */
+  resumeEpisode?: string;
+  /** 正在切换来源 */
+  switching?: boolean;
+  onPlay: (url: string, episodeLabel: string) => void;
+  onSwitchSource: (item: VideoItem) => void;
+  /** 本源所有线路都失败时，自动切到下一个候选源；返回是否已切换 */
+  onFallbackSource?: (episodeLabel: string) => Promise<boolean>;
+  onBack: () => void;
 }
 
-export function DetailView({ detail, playing, onPlay }: Props) {
+export function DetailView({
+  detail,
+  playing,
+  videoUrl,
+  videoReferer,
+  videoHeaders,
+  videoResolving,
+  candidates,
+  activeItem,
+  resumeEpisode,
+  switching,
+  onPlay,
+  onSwitchSource,
+  onFallbackSource,
+  onBack,
+}: Props) {
   const groups = detail.source_groups;
   const defaultIdx = groups.findIndex(
     (g) => g.source_name === detail.source_name,
@@ -27,22 +63,32 @@ export function DetailView({ detail, playing, onPlay }: Props) {
   const [playKey, setPlayKey] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const prefetchedRef = useRef<Set<string>>(new Set());
+  // 自动换线路：记录本集已经失败过的分组，避免来回兜圈子
+  const triedGroupsRef = useRef<Set<number>>(new Set());
+  const fallingBackRef = useRef(false);
 
   const displayedEps = showAll ? episodes : episodes.slice(0, 30);
 
-  // 自动播放第一集
+  /** 真正交给播放器的地址：插件源需等解析完成 */
+  const streamSrc =
+    videoUrl ?? (playing && !playing.startsWith("park://") ? playing : null);
+
+  // 进入详情自动播放：优先「继续观看」指定的集，否则第一集
   useEffect(() => {
     if (episodes.length > 0 && !playing) {
-      const first = episodes[0];
-      setPlayingLabel(first.label);
+      const target =
+        (resumeEpisode &&
+          episodes.find((ep) => ep.label === resumeEpisode)) ||
+        episodes[0];
+      setPlayingLabel(target.label);
       setPlayKey((k) => k + 1);
-      onPlay(first.url);
+      onPlay(target.url, target.label);
       // 后台预取弹幕
       if (detail?.title) {
         import("@tauri-apps/api/core").then(({ invoke }) => {
           invoke("fetch_danmaku", {
             title: detail.title,
-            episodeLabel: first.label,
+            episodeLabel: target.label,
           }).catch(() => {});
         });
       }
@@ -52,9 +98,11 @@ export function DetailView({ detail, playing, onPlay }: Props) {
   }, [episodes]);
 
   const handlePlay = (url: string, label: string) => {
+    // 用户主动选集 → 这一集的每条线路都重新给一次机会
+    triedGroupsRef.current = new Set();
     setPlayingLabel(label);
     setPlayKey((k) => k + 1);
-    onPlay(url);
+    onPlay(url, label);
     // 后台预取弹幕（不阻塞播放）
     if (detail?.title) {
       import("@tauri-apps/api/core").then(({ invoke }) => {
@@ -66,13 +114,113 @@ export function DetailView({ detail, playing, onPlay }: Props) {
     }
   };
 
+  // ── 连播：上一集 / 下一集 / 播完自动接下一集 ──
+  const [autoNext, setAutoNext] = useState(
+    () => localStorage.getItem(AUTO_NEXT_KEY) !== "0",
+  );
+  useEffect(() => {
+    localStorage.setItem(AUTO_NEXT_KEY, autoNext ? "1" : "0");
+  }, [autoNext]);
+
+  const currentIndex = episodes.findIndex((e) => e.label === playingLabel);
+  const prevEp = currentIndex > 0 ? episodes[currentIndex - 1] : null;
+  const nextEp =
+    currentIndex >= 0 && currentIndex < episodes.length - 1
+      ? episodes[currentIndex + 1]
+      : null;
+
+  // VideoPlayer 通过 ref 取最新回调，避免因闭包过期而接到错误的下一集
+  const stepRef = useRef<{
+    autoNext: boolean;
+    prev: EpisodeItem | null;
+    next: EpisodeItem | null;
+  }>({ autoNext, prev: prevEp, next: nextEp });
+  stepRef.current = { autoNext, prev: prevEp, next: nextEp };
+
+  const handleEnded = () => {
+    const { autoNext: enabled, next } = stepRef.current;
+    if (!enabled || !next) return;
+    triedGroupsRef.current = new Set();
+    setPlayingLabel(next.label);
+    setPlayKey((k) => k + 1);
+    onPlay(next.url, next.label);
+    toast(`自动连播 · ${cleanEpisodeLabel(next.label)}`, "info");
+  };
+
+  /**
+   * 播放器报错 / 首帧超时：先在本详情内换线路，线路穷尽后交给上层换源。
+   * 全部失败时保留播放器的错误遮罩，用户仍可手动重试或点右侧「播放来源」。
+   */
+  const handleError = async () => {
+    if (fallingBackRef.current) return;
+    const label = playingLabel;
+    triedGroupsRef.current.add(activeGroup);
+
+    for (let step = 1; step < groups.length; step += 1) {
+      const index = (activeGroup + step) % groups.length;
+      if (triedGroupsRef.current.has(index)) continue;
+      const eps = groups[index]?.episodes ?? [];
+      const target = eps.find((ep) => ep.label === label) ?? eps[0];
+      if (!target) continue;
+      triedGroupsRef.current.add(index);
+      fallingBackRef.current = true;
+      setActiveGroup(index);
+      setShowAll(eps.length <= 30);
+      setPlayingLabel(target.label);
+      setPlayKey((k) => k + 1);
+      onPlay(target.url, target.label);
+      toast(
+        `该线路无法播放，已切到「${getSourceDisplayName(groups[index].source_name)}」`,
+        "info",
+      );
+      window.setTimeout(() => {
+        fallingBackRef.current = false;
+      }, 1000);
+      return;
+    }
+
+    if (!onFallbackSource) return;
+    fallingBackRef.current = true;
+    await onFallbackSource(label);
+    fallingBackRef.current = false;
+  };
+
+  /** 手动重试：清空线路尝试记录，重新按顺序兜底 */
+  const handleRetry = () => {
+    triedGroupsRef.current = new Set();
+    fallingBackRef.current = false;
+  };
+
+  // Alt + ←/→ 切集（裸方向键被 Artplayer 用于快进/音量，避免冲突）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey) return;
+      const target =
+        e.key === "ArrowRight"
+          ? stepRef.current.next
+          : e.key === "ArrowLeft"
+            ? stepRef.current.prev
+            : null;
+      if (!target) return;
+      e.preventDefault();
+      triedGroupsRef.current = new Set();
+      setPlayingLabel(target.label);
+      setPlayKey((k) => k + 1);
+      onPlay(target.url, target.label);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // 当前集开始后，后台预热下一集清单与首批分片
   useEffect(() => {
     if (!playingLabel || episodes.length === 0) return;
     const index = episodes.findIndex((episode) => episode.label === playingLabel);
     const next = index >= 0 ? episodes[index + 1] : undefined;
+    // 插件源的播放地址需按集解析，交给播放时按需获取，不做列表预取
+    if (!next?.url || next.url.startsWith("park://")) return;
     if (
-      !next?.url ||
       next.url === playing ||
       prefetchedRef.current.has(next.url)
     ) {
@@ -90,6 +238,7 @@ export function DetailView({ detail, playing, onPlay }: Props) {
 
   const handleSourceChange = (index: number) => {
     const prevLabel = playingLabel;
+    triedGroupsRef.current.add(index);
     setActiveGroup(index);
     const newGroup = groups[index];
     const epCount = newGroup?.episodes.length ?? 0;
@@ -100,7 +249,7 @@ export function DetailView({ detail, playing, onPlay }: Props) {
       if (sameEp) {
         setPlayingLabel(sameEp.label);
         setPlayKey((k) => k + 1);
-        onPlay(sameEp.url);
+        onPlay(sameEp.url, sameEp.label);
         return;
       }
     }
@@ -113,18 +262,64 @@ export function DetailView({ detail, playing, onPlay }: Props) {
     >
       {/* ── Main content: left-right layout ── */}
       <main className="relative flex flex-1 overflow-hidden">
+        {/* ── 返回按钮 ── */}
+        <button
+          onClick={onBack}
+          className="absolute left-4 top-4 z-40 flex items-center gap-1.5 rounded-full px-3 py-2 text-[12.5px] font-medium transition-all duration-200 hover:bg-black/50 active:scale-[0.96]"
+          style={{
+            background: "rgba(0,0,0,0.35)",
+            backdropFilter: "blur(12px)",
+            WebkitBackdropFilter: "blur(12px)",
+            color: "rgba(255,255,255,0.92)",
+          }}
+          title="返回列表（Esc）"
+        >
+          <svg
+            className="h-4 w-4"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M15 19l-7-7 7-7"
+            />
+          </svg>
+          返回
+        </button>
+
         {/* ── Left: Player area (flex-1 填充剩余空间) ── */}
         <div className="flex flex-1 flex-col overflow-hidden">
-          {playing ? (
+          {playing && streamSrc ? (
             <div className="flex flex-1 items-center justify-center bg-black">
               <div className="h-full w-full max-h-full">
                 <VideoPlayer
-                  url={playing}
+                  url={streamSrc}
+                  referer={videoReferer}
+                  extraHeaders={videoHeaders}
                   title={detail.title}
                   episodeLabel={playingLabel}
                   playKey={playKey}
+                  onEnded={handleEnded}
+                  onError={() => void handleError()}
+                  onRetry={handleRetry}
                 />
               </div>
+            </div>
+          ) : playing && videoResolving ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-black">
+              <div
+                className="h-8 w-8 animate-spin rounded-full border-2 border-t-transparent"
+                style={{ borderColor: "rgba(255,255,255,0.4)" }}
+              />
+              <span
+                className="text-[13px]"
+                style={{ color: "rgba(255,255,255,0.55)" }}
+              >
+                正在获取播放地址...
+              </span>
             </div>
           ) : (
             <div
@@ -287,7 +482,60 @@ export function DetailView({ detail, playing, onPlay }: Props) {
               </p>
             )}
 
-            {/* ── Source dropdown ── */}
+            {/* ── 来源选择（多源同片） ── */}
+            {candidates.length > 1 && (
+              <div className="mb-4">
+                <div className="mb-2 flex items-center gap-2">
+                  <div
+                    className="h-[14px] w-[2px] rounded-full"
+                    style={{ background: "var(--primary)" }}
+                  />
+                  <span
+                    className="text-[12px] font-semibold uppercase tracking-wider"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    播放来源
+                  </span>
+                  {switching && (
+                    <span
+                      className="text-[11px]"
+                      style={{ color: "var(--text-tertiary)" }}
+                    >
+                      切换中...
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {candidates.map((cand) => {
+                    const isActive =
+                      cand.source.api_url === activeItem.source.api_url &&
+                      cand.id === activeItem.id;
+                    return (
+                      <button
+                        key={`${cand.source.api_url}-${cand.id}`}
+                        disabled={isActive || switching}
+                        onClick={() => onSwitchSource(cand)}
+                        className="rounded-full px-3 py-1.5 text-[12px] font-medium transition-all duration-200 disabled:cursor-default active:scale-[0.97]"
+                        style={{
+                          background: isActive
+                            ? "var(--primary)"
+                            : "var(--secondary)",
+                          color: isActive ? "#fff" : "var(--text-secondary)",
+                        }}
+                        title={cand.source.name}
+                      >
+                        {cand.source.name}
+                        {cand.episodes.length > 0
+                          ? ` · ${cand.episodes.length}集`
+                          : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* ── 来源 dropdown ── */}
             {groups.length > 1 && (
               <div className="mb-4">
                 <div className="mb-2 flex items-center gap-2">
@@ -299,7 +547,7 @@ export function DetailView({ detail, playing, onPlay }: Props) {
                     className="text-[12px] font-semibold uppercase tracking-wider"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    切换来源
+                    播放分组
                   </span>
                 </div>
                 <select
@@ -323,6 +571,45 @@ export function DetailView({ detail, playing, onPlay }: Props) {
               </div>
             )}
 
+            {/* ── 连播控制 ── */}
+            {episodes.length > 0 && (
+              <div className="mb-3 flex items-center gap-2">
+                <StepButton
+                  disabled={!prevEp}
+                  onClick={() => prevEp && handlePlay(prevEp.url, prevEp.label)}
+                  label="上一集"
+                  direction="prev"
+                />
+                <StepButton
+                  disabled={!nextEp}
+                  onClick={() => nextEp && handlePlay(nextEp.url, nextEp.label)}
+                  label="下一集"
+                  direction="next"
+                />
+                <button
+                  onClick={() => setAutoNext((v) => !v)}
+                  className="ml-auto flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-all duration-200 active:scale-[0.96]"
+                  style={{
+                    border: `1px solid ${autoNext ? "var(--blue-border)" : "var(--border)"}`,
+                    background: autoNext ? "var(--blue-bg)" : "var(--card)",
+                    color: autoNext ? "var(--blue)" : "var(--text-tertiary)",
+                  }}
+                  title="播完自动接下一集（Alt + ←/→ 可手动切集）"
+                >
+                  <span
+                    className="inline-flex h-3 w-3 items-center justify-center rounded-full text-[9px]"
+                    style={{
+                      background: autoNext ? "var(--blue)" : "var(--border)",
+                      color: "#fff",
+                    }}
+                  >
+                    {autoNext ? "✓" : ""}
+                  </span>
+                  自动连播
+                </button>
+              </div>
+            )}
+
             {/* Episode Grid */}
             <EpisodeGrid
               episodes={episodes}
@@ -336,5 +623,46 @@ export function DetailView({ detail, playing, onPlay }: Props) {
         </div>
       </main>
     </div>
+  );
+}
+
+function StepButton({
+  disabled,
+  onClick,
+  label,
+  direction,
+}: {
+  disabled: boolean;
+  onClick: () => void;
+  label: string;
+  direction: "prev" | "next";
+}) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-all duration-200 disabled:cursor-default disabled:opacity-45 active:scale-[0.96]"
+      style={{
+        border: "1px solid var(--border)",
+        background: "var(--card)",
+        color: "var(--foreground)",
+        boxShadow: "var(--shadow-3d-sm)",
+      }}
+    >
+      <svg
+        className="h-3 w-3"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+      >
+        <path
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth={2.2}
+          d={direction === "prev" ? "M15 19l-7-7 7-7" : "M9 5l7 7-7 7"}
+        />
+      </svg>
+      {label}
+    </button>
   );
 }

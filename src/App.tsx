@@ -1,158 +1,84 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { searchVideo, getVideoDetail } from "./lib/api";
+import {
+  searchVideo,
+  getVideoDetail,
+  parkDetail,
+  parkVideos,
+} from "./lib/api";
+import { isParkSource, parkKey, parkRemoteId, parseParkEpisode } from "./lib/park";
 import { toast, ToastContainer } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { SearchView } from "./components/SearchView";
 import { DetailView } from "./components/DetailView";
 import type { VideoItem, VideoDetail, SearchUpdateEvent } from "./types";
-import { mergeSearchResults } from "./lib/utils";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import {
+  mergeSearchResults,
+  groupByTitle,
+  sortGroupsByQuery,
+  recordRecent,
+  type TitleGroup,
+} from "./lib/utils";
 import "./App.css";
 
 const PAGE_SIZE = 20;
 
-function AppInner() {
-  // ── 检测是否是详情窗口（必须在 state 声明前，因为 detailLoading 初始化依赖此值） ──
-  const params = new URLSearchParams(window.location.search);
-  const isDetailWindow = params.get("detail") === "true";
+/** 候选源的唯一标识：自动换源时用来记录「这一源已经试过」 */
+function sourceKeyOf(item: VideoItem) {
+  return `${item.source.api_url}|${item.id}`;
+}
 
+interface OpenDetailState {
+  detail: VideoDetail;
+  candidates: VideoItem[];
+  activeItem: VideoItem;
+  /** 从「继续观看」进入时，指定要播放的集 */
+  resumeEpisode?: string;
+}
+
+function AppInner() {
   const [query, setQuery] = useState("");
+  /** 已提交的搜索词：用来做相关性排序，不受输入框实时编辑影响 */
+  const [submitted, setSubmitted] = useState("");
   const [results, setResults] = useState<VideoItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [searched, setSearched] = useState(false);
   const [sourcesTotal, setSourcesTotal] = useState(0);
   const [sourcesResponding, setSourcesResponding] = useState(0);
-  const [currentTypeId, setCurrentTypeId] = useState<number | undefined>();
   const [displayCount, setDisplayCount] = useState(PAGE_SIZE);
-  const [detail, setDetail] = useState<VideoDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(isDetailWindow);
+  const [detailState, setDetailState] = useState<OpenDetailState | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [playing, setPlaying] = useState<string | null>(null);
+  /** 实际播放地址：Apple CMS 源与 playing 相同；插件源需二次解析出真实 HLS 地址 */
+  const [videoInfo, setVideoInfo] = useState<{
+    src: string;
+    referer?: string;
+    headers?: Record<string, string>;
+  } | null>(null);
+  const [videoResolving, setVideoResolving] = useState(false);
 
-  // ── 详情窗口自动加载数据 ──
-  useEffect(() => {
-    if (!isDetailWindow) return;
-    const id = params.get("id");
-    const source = params.get("source");
-    const api = params.get("api");
-    if (!id || !source || !api) return;
+  // ── 按标题聚合：多源同片只展示一张卡，详情里再切换来源 ──
+  // 关键词搜索额外按相关性排序：完全匹配的「少帅」排在「少帅的娇妻」前面
+  const groups = useMemo(
+    () => sortGroupsByQuery(groupByTitle(results), submitted),
+    [results, submitted],
+  );
+  const displayedGroups = useMemo(
+    () => groups.slice(0, displayCount),
+    [groups, displayCount],
+  );
+  const hasMore = displayCount < groups.length;
 
-    setDetailLoading(true);
-    getVideoDetail(source, api, id)
-      .then(setDetail)
-      .catch((e) => {
-        console.error("[detail] fetch failed:", e);
-        toast(`详情加载失败: ${e.message || e}`, "error");
-      })
-      .finally(() => setDetailLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // ── 详情窗口渲染 ──
-  if (isDetailWindow) {
-    if (detailLoading) {
-      return (
-        <div
-          className="flex h-screen w-screen items-center justify-center"
-          style={{ background: "var(--background)" }}
-        >
-          <div className="flex flex-col items-center gap-3">
-            <div
-              className="h-8 w-8 animate-spin rounded-full border-2 border-t-transparent"
-              style={{
-                borderColor: "var(--border)",
-                borderTopColor: "var(--primary)",
-              }}
-            />
-            <span
-              className="text-[13px]"
-              style={{ color: "var(--text-tertiary)" }}
-            >
-              加载详情中...
-            </span>
-          </div>
-        </div>
-      );
-    }
-
-    if (detail) {
-      return (
-        <>
-          <DetailView
-            detail={detail}
-            playing={playing}
-            onPlay={(url) => setPlaying(url)}
-          />
-          <ToastContainer />
-        </>
-      );
-    }
-
-    // ── 详情加载失败降级 UI ──
-    return (
-      <div
-        className="flex h-screen w-screen flex-col items-center justify-center gap-5"
-        style={{ background: "var(--background)" }}
-      >
-        <div
-          className="flex h-14 w-14 items-center justify-center rounded-2xl"
-          style={{ background: "var(--secondary)" }}
-        >
-          <svg
-            className="h-6 w-6"
-            style={{ color: "var(--text-tertiary)" }}
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth={1.5}
-              d="M12 9v2m0 4h.01M5.07 19H19a2 2 0 001.75-2.75L13.75 4a2 2 0 00-3.5 0L3.25 16.25A2 2 0 005.07 19z"
-            />
-          </svg>
-        </div>
-        <p
-          className="text-[16px] font-semibold"
-          style={{ color: "var(--foreground)" }}
-        >
-          详情加载失败
-        </p>
-        <p
-          className="text-[13px] -mt-3"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          请检查网络连接后重试
-        </p>
-        <button
-          onClick={() => window.location.reload()}
-          className="rounded-full px-5 py-2 text-[13px] font-medium transition-all duration-200 active:scale-[0.95]"
-          style={{
-            background: "var(--primary)",
-            color: "#fff",
-          }}
-        >
-          重新加载
-        </button>
-        <ToastContainer />
-      </div>
-    );
-  }
-
-  // ── 主窗口 ──
-
-  const doSearch = useCallback(async (q: string, typeId?: number) => {
+  // ── 关键词搜索（主入口） ──
+  const doSearch = useCallback(async (q: string) => {
     const keyword = q.trim();
-    if (!keyword && typeId === undefined) return;
+    if (!keyword) return;
     setSearching(true);
     setSearched(true);
-    setDetail(null);
-    setPlaying(null);
-    setCurrentTypeId(typeId);
+    setSubmitted(keyword);
     setDisplayCount(PAGE_SIZE);
     try {
-      const r = await searchVideo(keyword, typeId, 1);
+      const r = await searchVideo(keyword, undefined, 1);
       setResults(r.items);
       setSourcesTotal(r.sources_total);
       setSourcesResponding(r.sources_responding);
@@ -166,58 +92,198 @@ function AppInner() {
     }
   }, []);
 
-  const displayedResults = results.slice(0, displayCount);
-  const hasMore = displayCount < results.length;
-
-  const openDetail = useCallback(async (item: VideoItem) => {
-    const label = `detail-${item.id}`;
-
-    // 如果已存在同标签窗口，聚焦（do nothing）
-    const existing = await WebviewWindow.getByLabel(label);
-    if (existing) {
-      await existing.setFocus();
-      return;
-    }
-
-    // 立即创建窗口，无需等待详情数据
-    // 窗口自己会通过 URL 参数加载详情
-    const detailWindow = new WebviewWindow(label, {
-      url: `/?detail=true&id=${encodeURIComponent(item.id)}&source=${encodeURIComponent(item.source.name)}&api=${encodeURIComponent(item.source.api_url)}`,
-      title: item.title,
-      width: 1280,
-      height: 800,
-    });
-
-    detailWindow.once("tauri://error", (err) => {
-      console.error("[detail] window creation failed:", err);
-    });
+  const loadMore = useCallback(() => {
+    setDisplayCount((prev) => prev + PAGE_SIZE);
   }, []);
 
-  // Keyboard shortcuts (仅主窗口生效)
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "k") {
-        e.preventDefault();
-        if (detail) {
-          setDetail(null);
-          setPlaying(null);
-        }
-      }
-      if (e.key === "Escape") {
-        if (playing) {
-          setPlaying(null);
-          return;
-        }
-        if (detail) {
-          setDetail(null);
-        }
-      }
-    };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [playing, detail]);
+  // ── 取详情：插件源走 park 专用命令，采集源走 Apple CMS 详情接口 ──
+  const loadDetail = useCallback(async (item: VideoItem) => {
+    if (isParkSource(item.source.api_url)) {
+      return parkDetail(
+        parkKey(item.source.api_url),
+        parkRemoteId(item.id),
+      );
+    }
+    return getVideoDetail(item.source.name, item.source.api_url, item.id);
+  }, []);
 
-  // 监听搜索结果增量推送
+  // ── 自动换源：当前源的所有播放线路都失败后，接着试下一个候选源 ──
+  const detailRef = useRef<OpenDetailState | null>(null);
+  detailRef.current = detailState;
+  const triedSourcesRef = useRef<Set<string>>(new Set());
+
+  const fallbackToNextSource = useCallback(
+    async (episodeLabel: string) => {
+      const state = detailRef.current;
+      if (!state) return false;
+      triedSourcesRef.current.add(sourceKeyOf(state.activeItem));
+      const pool = state.candidates
+        .filter((c) => !triedSourcesRef.current.has(sourceKeyOf(c)))
+        .slice(0, 2);
+
+      for (const cand of pool) {
+        triedSourcesRef.current.add(sourceKeyOf(cand));
+        let detail: VideoDetail | null = null;
+        try {
+          detail = await loadDetail(cand);
+        } catch {
+          continue;
+        }
+        if (!detail || (detail.episodes.length === 0 && detail.source_groups.length === 0)) {
+          continue;
+        }
+        setPlaying(null);
+        setVideoInfo(null);
+        setDetailState({
+          detail,
+          candidates: state.candidates,
+          activeItem: cand,
+          // 换源后回到同一集，用户不需要再手动找一遍
+          resumeEpisode: episodeLabel,
+        });
+        toast(`该源不可用，已自动切到「${cand.source.name}」`, "info");
+        return true;
+      }
+      toast("所有来源都试过一遍仍无法播放，可稍后重试", "error");
+      return false;
+    },
+    [loadDetail],
+  );
+
+  // ── 打开详情：主窗口内切换，不再新开窗口 ──
+  // 首选集数最多的源；该源失效时自动尝试下一个候选源
+  const openDetail = useCallback(
+    async (group: TitleGroup, resumeEpisode?: string) => {
+      if (group.candidates.length === 0) return;
+      setDetailLoading(true);
+      setPlaying(null);
+      setVideoInfo(null);
+      triedSourcesRef.current = new Set();
+
+      let detail: VideoDetail | null = null;
+      let active: VideoItem | null = null;
+      for (const cand of group.candidates.slice(0, 3)) {
+        try {
+          detail = await loadDetail(cand);
+          active = cand;
+          break;
+        } catch {
+          triedSourcesRef.current.add(sourceKeyOf(cand));
+        }
+      }
+
+      if (detail && active) {
+        setDetailState({
+          detail,
+          candidates: group.candidates,
+          activeItem: active,
+          resumeEpisode,
+        });
+      } else {
+        toast("所有来源都暂时不可用，请稍后重试或换个片源", "error");
+      }
+      setDetailLoading(false);
+    },
+    [loadDetail],
+  );
+
+  // ── 在详情内切换来源：重新拉取该源详情，保留其余候选 ──
+  const switchSource = useCallback(
+    async (item: VideoItem) => {
+      setDetailLoading(true);
+      // 用户手动指定来源，尝试记录随之作废
+      triedSourcesRef.current = new Set([sourceKeyOf(item)]);
+      try {
+        const detail = await loadDetail(item);
+        setPlaying(null);
+        setVideoInfo(null);
+        setDetailState((prev) =>
+          prev
+            ? { ...prev, detail, activeItem: item, resumeEpisode: undefined }
+            : prev,
+        );
+      } catch {
+        toast("该来源暂无可用剧集，换一个源试试", "error");
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [loadDetail],
+  );
+
+  const closeDetail = useCallback(() => {
+    setDetailState(null);
+    setPlaying(null);
+    setVideoInfo(null);
+    triedSourcesRef.current = new Set();
+  }, []);
+
+  // ── 播放：插件源的剧集是 park:// 标记，需再解析一次拿到真实 HLS 与鉴权头 ──
+  const handlePlay = useCallback(
+    async (url: string, episodeLabel: string) => {
+      setPlaying(url);
+      if (detailState) {
+        recordRecent({
+          title: detailState.detail.title,
+          poster: detailState.detail.poster,
+          id: detailState.activeItem.id,
+          apiUrl: detailState.activeItem.source.api_url,
+          sourceName: detailState.activeItem.source.name,
+          episode: episodeLabel,
+        });
+      }
+
+      const target = parseParkEpisode(url);
+      if (!target) {
+        // 采集源：剧集地址即可播放
+        setVideoInfo({ src: url });
+        setVideoResolving(false);
+        return;
+      }
+
+      setVideoInfo(null);
+      setVideoResolving(true);
+      try {
+        const list = await parkVideos(
+          target.key,
+          target.remoteId,
+          target.episodeId,
+        );
+        const chosen = list.find((v) => v.preferred) ?? list[0];
+        if (!chosen?.url) throw new Error("未解析到播放地址");
+        const headers = (chosen.headers ?? {}) as Record<string, string>;
+        const referer =
+          headers["Referer"] ||
+          headers["referer"] ||
+          `https://${new URL(chosen.url).hostname}/`;
+        const extra: Record<string, string> = {};
+        for (const [name, value] of Object.entries(headers)) {
+          if (name.toLowerCase() !== "referer") extra[name] = value;
+        }
+        setVideoInfo({ src: chosen.url, referer, headers: extra });
+      } catch {
+        // 解析不到地址同样视为播放失败，自动继续尝试下一个来源
+        await fallbackToNextSource(episodeLabel);
+      } finally {
+        setVideoResolving(false);
+      }
+    },
+    [detailState, fallbackToNextSource],
+  );
+
+  // ── 快捷键：Esc 直接返回列表 ──
+  // 全屏场景由 VideoPlayer 在捕获阶段优先处理（退出全屏并拦截本次按键）；
+  // 这里不再用 Esc 关闭播放器本身，避免反复销毁/重建播放器带来的重载与卡顿。
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (detailState) closeDetail();
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [detailState, closeDetail]);
+
+  // ── 监听搜索结果增量推送 ──
   useEffect(() => {
     const unlisten = listen<SearchUpdateEvent>("search-update", (event) => {
       const { items: newItems, sources_responding: sr } = event.payload;
@@ -231,30 +297,82 @@ function AppInner() {
 
   const handleHome = useCallback(() => {
     setQuery("");
+    setSubmitted("");
     setResults([]);
     setSearched(false);
     setSearching(false);
-    setCurrentTypeId(undefined);
     setDisplayCount(PAGE_SIZE);
   }, []);
 
-  const loadingRef = useRef(false);
-
-  const loadMore = useCallback(() => {
-    if (loadingRef.current) return;
-    loadingRef.current = true;
-    setDisplayCount((prev) => Math.min(prev + PAGE_SIZE, results.length));
-    loadingRef.current = false;
-  }, [results.length]);
-
-  // ── Detail view (主窗口内联，搜索结果下方) ──
-  if (detailLoading) {
-    return (
+  return (
+    <>
+      {/*
+        列表视图常驻：进详情只做隐藏而不卸载。
+        用 visibility 而非 display，是为了保住滚动位置；
+        返回时所在分类、二级筛选、已加载内容与浏览进度都还在，
+        不会每次都被弹回首页重新一遍遍加载。
+      */}
       <div
-        className="flex h-screen w-screen items-center justify-center"
-        style={{ background: "var(--background)" }}
+        style={
+          detailState
+            ? {
+                position: "fixed",
+                inset: 0,
+                visibility: "hidden",
+                pointerEvents: "none",
+              }
+            : undefined
+        }
       >
-        <div className="flex flex-col items-center gap-3">
+        <SearchView
+          query={query}
+          onQueryChange={setQuery}
+          onSearch={doSearch}
+          onHome={handleHome}
+          searching={searching}
+          searched={searched}
+          groups={displayedGroups}
+          groupCount={groups.length}
+          sourcesTotal={sourcesTotal}
+          sourcesResponding={sourcesResponding}
+          onSelectGroup={openDetail}
+          loadMore={loadMore}
+          hasMore={hasMore}
+          paused={!!detailState}
+        />
+      </div>
+
+      {detailState && (
+        <div
+          className="fixed inset-0 z-30 animate-fade-in"
+          style={{ background: "var(--background)" }}
+        >
+          <DetailView
+            key={`${detailState.activeItem.source.api_url}|${detailState.activeItem.id}`}
+            detail={detailState.detail}
+            playing={playing}
+            videoUrl={videoInfo?.src ?? null}
+            videoReferer={videoInfo?.referer}
+            videoHeaders={videoInfo?.headers}
+            videoResolving={videoResolving}
+            candidates={detailState.candidates}
+            activeItem={detailState.activeItem}
+            resumeEpisode={detailState.resumeEpisode}
+            switching={detailLoading}
+            onPlay={handlePlay}
+            onSwitchSource={switchSource}
+            onFallbackSource={fallbackToNextSource}
+            onBack={closeDetail}
+          />
+        </div>
+      )}
+
+      {/* 详情加载占位：叠加在原列表之上，不再整屏替换 */}
+      {detailLoading && !detailState && (
+        <div
+          className="fixed inset-0 z-40 flex flex-col items-center justify-center gap-3"
+          style={{ background: "rgba(0,0,0,0.28)", backdropFilter: "blur(3px)" }}
+        >
           <div
             className="h-8 w-8 animate-spin rounded-full border-2 border-t-transparent"
             style={{
@@ -262,48 +380,12 @@ function AppInner() {
               borderTopColor: "var(--primary)",
             }}
           />
-          <span
-            className="text-[13px]"
-            style={{ color: "var(--text-tertiary)" }}
-          >
+          <span className="text-[13px]" style={{ color: "var(--text-tertiary)" }}>
             加载详情中...
           </span>
         </div>
-      </div>
-    );
-  }
+      )}
 
-  if (detail) {
-    return (
-      <>
-        <DetailView
-          detail={detail}
-          playing={playing}
-          onPlay={(url) => setPlaying(url)}
-        />
-        <ToastContainer />
-      </>
-    );
-  }
-
-  // ── Search / explore view ──
-  return (
-    <>
-      <SearchView
-        query={query}
-        onQueryChange={setQuery}
-        onSearch={doSearch}
-        onHome={handleHome}
-        searching={searching}
-        searched={searched}
-        results={displayedResults}
-        sourcesTotal={sourcesTotal}
-        sourcesResponding={sourcesResponding}
-        currentTypeId={currentTypeId}
-        onSelectItem={openDetail}
-        loadMore={loadMore}
-        hasMore={hasMore}
-      />
       <ToastContainer />
     </>
   );

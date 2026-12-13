@@ -1,4 +1,4 @@
-import { type RefObject } from "react";
+import { useEffect, type RefObject } from "react";
 
 interface Props {
   inputRef: RefObject<HTMLInputElement | null>;
@@ -15,6 +15,13 @@ export function SearchBar({
   onSearch,
   placeholder = "搜索电影、剧集、演员...",
 }: Props) {
+  // 首屏聚焦一次，打开应用即可直接打字，省掉一次点击
+  useEffect(() => {
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 120);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <div className="w-full max-w-lg">
       <div className="relative">
@@ -38,11 +45,47 @@ export function SearchBar({
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") onSearch();
+            if (e.key === "Enter") {
+              onSearch();
+              return;
+            }
+            // Esc 清空当前输入（无内容时把焦点让给页面，不冒泡到返回逻辑）
+            if (e.key === "Escape") {
+              if (query) {
+                e.stopPropagation();
+                onQueryChange("");
+              }
+            }
           }}
           placeholder={placeholder}
-          className="input-search"
+          className="input-search pr-10"
         />
+        {query && (
+          <button
+            onClick={() => {
+              onQueryChange("");
+              inputRef.current?.focus();
+            }}
+            className="absolute right-2.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full transition-colors hover:bg-black/10"
+            style={{ color: "var(--text-tertiary)" }}
+            title="清空（Esc）"
+            aria-label="清空搜索"
+          >
+            <svg
+              className="h-3.5 w-3.5"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M6 18L18 6M6 6l12 12"
+              />
+            </svg>
+          </button>
+        )}
       </div>
     </div>
   );
