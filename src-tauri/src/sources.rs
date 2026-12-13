@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 ///
 /// 设为 `Some("源名称")` 时只使用该源，便于逐平台验证。
 /// 设为 `None` 则使用全部源（正式模式）。
-pub const DEBUG_SINGLE_SOURCE: Option<&str> = Some("量子资源");
+pub const DEBUG_SINGLE_SOURCE: Option<&str> = None;
 
 /// 调试模式：仅使用 TVBox 发现源，跳过内置源
 /// 设为 `true` 时跳过 BUILTIN_SOURCES，仅从 TVBox 配置中发现源
@@ -28,16 +28,17 @@ pub const DEBUG_TVBOX_ONLY: bool = false;
 /// TVBox 配置 URL 列表，从中发现 type=1 的视频源
 const TVBOX_CONFIGS: &[&str] = &[
     "https://raw.liucn.cc/box/m.json",
-    "https://bjq.catvod.site/",
     "https://file.alexlin1688.top/my_file/tvbox/alexlin_db06/ok_m01.json",
     "https://9280.kstore.vip/wex.json",
-    "http://fmys.top/fmys.json",
 ];
 
 /// 可直接播放的苹果 CMS 采集源（type=1 XML/JSON API）
+///
+/// 只收录经过实测可达的源；不可达的源会在运行时被健康检查自动剔除。
 pub const BUILTIN_SOURCES: &[(&str, &str)] = &[
+    ("无尽资源", "https://api.wujinapi.com/api.php/provide/vod/at/json"),
+    ("非凡资源", "https://api.ffzyapi.com/api.php/provide/vod/at/json"),
     ("量子资源", "https://cj.lziapi.com/api.php/provide/vod/at/json"),
-    ("非凡资源", "http://cj.ffzyapi.com/api.php/provide/vod/at/json"),
     ("红牛资源", "https://www.hongniuzy2.com/api.php/provide/vod/at/json"),
     ("短剧资源", "https://api.duanjuzy.com/api.php/provide/vod/at/json"),
 ];
@@ -176,17 +177,29 @@ fn strip_comments(json: &str) -> String {
     let mut r = String::with_capacity(json.len());
     let c: Vec<char> = json.chars().collect();
     let mut i = 0;
+    // 去掉 BOM，部分配置以 UTF-8 BOM 开头会让 serde_json 直接解析失败
+    if i < c.len() && c[i] == '\u{feff}' {
+        i += 1;
+    }
     while i < c.len() {
         if c[i] == '"' {
             r.push('"');
             i += 1;
             while i < c.len() {
-                r.push(c[i]);
-                if c[i] == '\\' && i + 1 < c.len() {
+                // 配置里常见未转义的控制字符（换行/制表），serde_json 会报
+                // "invalid control character"；这里统一替换为空格。
+                let ch = c[i];
+                if ch == '\\' && i + 1 < c.len() {
+                    r.push(ch);
                     i += 1;
                     r.push(c[i]);
-                } else if c[i] == '"' {
+                } else if ch == '"' {
+                    r.push(ch);
                     break;
+                } else if ch < ' ' {
+                    r.push(' ');
+                } else {
+                    r.push(ch);
                 }
                 i += 1;
             }
@@ -281,10 +294,12 @@ pub async fn collect_sources() -> Vec<SourceDef> {
         for r in join_all(tasks).await {
             if let Ok(Some(text)) = r {
                 for s in extract_type1(&text) {
-                    if seen.insert(s.url.clone()) {
+                    // 部分配置使用中文域名，reqwest 需要 ASCII 主机名，统一转 punycode
+                    let url = idn_encode(&s.url);
+                    if seen.insert(url.clone()) {
                         let name = s.name.trim().to_string();
                         if !name.is_empty() {
-                            sources.push(SourceDef { name, url: s.url });
+                            sources.push(SourceDef { name, url });
                         }
                     }
                 }
