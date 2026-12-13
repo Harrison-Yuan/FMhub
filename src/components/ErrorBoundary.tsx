@@ -1,5 +1,4 @@
 import { Component, type ReactNode, type ErrorInfo } from "react";
-import { Button } from "@/components/ui/button";
 
 interface Props {
   children: ReactNode;
@@ -64,17 +63,16 @@ export class ErrorBoundary extends Component<Props, State> {
           >
             {this.state.error?.message}
           </p>
-          <Button
-            variant="default"
-            size="lg"
-            className="mt-2 rounded-xl px-8 h-11 text-[15px]"
+          <button
             onClick={() => {
               this.setState({ hasError: false, error: null });
               window.location.reload();
             }}
+            className="mt-2 h-11 rounded-xl px-8 text-[15px] font-medium text-white transition-transform active:scale-[0.97]"
+            style={{ background: "var(--primary)" }}
           >
             重新加载
-          </Button>
+          </button>
         </div>
       );
     }
