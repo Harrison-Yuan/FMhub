@@ -3,7 +3,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::categories;
-use crate::client::{is_source_healthy, mark_failure, mark_success, source_health_score, CLIENT};
+use crate::client::{is_source_healthy, source_health_score};
 use crate::mapping;
 use crate::models::{
     AppleCmsResponse, RssResponse, SearchResult, SourceDef, SourceInfo, VideoItem,
@@ -78,7 +78,9 @@ pub async fn search_video(
 
     // 分类浏览一次要拉多个子分类，参与源过多会导致请求量爆炸；
     // 只取前面的内置优质源，关键词搜索仍然用全部源。
+    // 先按健康度排序：曾成功过的源优先，避免「前 8 个里一半是死的」。
     if collect_all && sources.len() > 8 {
+        sources.sort_by_key(|s| std::cmp::Reverse(source_health_score(&s.url)));
         sources.truncate(8);
     }
 
@@ -278,18 +280,10 @@ async fn fetch_source(
     keyword: &str,
 ) -> Result<Vec<VideoItem>, String> {
     let enrich = !keyword.is_empty();
-    let resp = CLIENT.get(url).send().await.map_err(|e| {
-        mark_failure(api_base);
-        format!("[{}] {}", name, e)
-    })?;
-    if !resp.status().is_success() {
-        mark_failure(api_base);
-        return Err(format!("[{}] HTTP {}", name, resp.status()));
-    }
-    mark_success(api_base);
-    let text =
-        String::from_utf8_lossy(&resp.bytes().await.map_err(|e| format!("[{}] read: {}", name, e))?)
-            .to_string();
+    // 由 client 统一处理通道与健康状态：直连优先，被墙的源自动回退系统代理
+    let text = crate::client::get_text(api_base, url)
+        .await
+        .map_err(|e| format!("[{}] {}", name, e))?;
     if text.trim().is_empty() {
         return Err(format!("[{}] empty", name));
     }
@@ -426,9 +420,9 @@ async fn enrich_posters(api_base: &str, items: &mut [VideoItem]) {
         api_base,
         &[("ac", "detail".to_string()), ("ids", ids.join(","))],
     );
-    let text = match CLIENT.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
-        _ => return,
+    let text = match crate::client::get_text(api_base, &url).await {
+        Ok(text) => text,
+        Err(_) => return,
     };
     let Ok(ac) = serde_json::from_str::<AppleCmsResponse>(&text) else {
         return;

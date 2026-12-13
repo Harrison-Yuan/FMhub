@@ -5,7 +5,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::client::CLIENT;
 use crate::models::{
     AppleCmsResponse, SourceDef, SourceGroup, VideoDetail,
 };
@@ -105,19 +104,14 @@ async fn fetch_single_detail(
     let paths = handler.build_detail_urls(base, video_id);
     eprintln!("[detail] '{}' trying URLs: {:?}", source_name, paths);
     for path in &paths {
-        let resp = match CLIENT.get(path).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                eprintln!("[detail] '{}' HTTP {} for {}", source_name, r.status(), path);
-                continue;
-            }
+        // 统一走 client 的双通道：被墙的源自动回退系统代理
+        let text = match crate::client::get_text(api_url, path).await {
+            Ok(text) => text,
             Err(e) => {
                 eprintln!("[detail] '{}' request failed: {} for {}", source_name, e, path);
                 continue;
             }
         };
-        let text =
-            String::from_utf8_lossy(&resp.bytes().await.unwrap_or_default()).to_string();
         eprintln!("[detail] '{}' response: {}B", source_name, text.len());
 
         match serde_json::from_str::<AppleCmsResponse>(&text) {
@@ -186,13 +180,9 @@ async fn fetch_source_detail_impl(
         api_url.trim_end_matches('/'),
         encoded
     );
-    let resp = match CLIENT.get(&search_url).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return vec![],
-    };
-    let text = match resp.text().await {
-        Ok(t) => t,
-        _ => return vec![],
+    let text = match crate::client::get_text(api_url, &search_url).await {
+        Ok(text) => text,
+        Err(_) => return vec![],
     };
     let ac: AppleCmsResponse = match serde_json::from_str(&text) {
         Ok(a) => a,
@@ -218,25 +208,23 @@ async fn fetch_source_detail_impl(
             api_url.trim_end_matches('/'),
             vid
         );
-        if let Ok(resp) = CLIENT.get(&detail_url).send().await {
-            if let Ok(text) = resp.text().await {
-                if let Ok(ac) = serde_json::from_str::<AppleCmsResponse>(&text) {
-                    if let Some(list) = ac.list {
-                        if let Some(item) = list.into_iter().next() {
-                            let from = item.vod_play_from.unwrap_or_default();
-                            let urls = item.vod_play_url.unwrap_or_default();
-                            let mut groups = parse_source_groups(&from, &urls);
-                            if groups.is_empty() {
-                                let eps = parse_episodes(&from, &urls);
-                                if !eps.is_empty() {
-                                    groups.push(SourceGroup {
-                                        source_name: source_name.to_string(),
-                                        episodes: eps,
-                                    });
-                                }
+        if let Ok(text) = crate::client::get_text(api_url, &detail_url).await {
+            if let Ok(ac) = serde_json::from_str::<AppleCmsResponse>(&text) {
+                if let Some(list) = ac.list {
+                    if let Some(item) = list.into_iter().next() {
+                        let from = item.vod_play_from.unwrap_or_default();
+                        let urls = item.vod_play_url.unwrap_or_default();
+                        let mut groups = parse_source_groups(&from, &urls);
+                        if groups.is_empty() {
+                            let eps = parse_episodes(&from, &urls);
+                            if !eps.is_empty() {
+                                groups.push(SourceGroup {
+                                    source_name: source_name.to_string(),
+                                    episodes: eps,
+                                });
                             }
-                            return groups;
                         }
+                        return groups;
                     }
                 }
             }

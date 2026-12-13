@@ -482,9 +482,24 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .setup(|_app| {
+            // 健康状态从磁盘恢复：重启后直接跳过已知死源
+            client::load_health_cache();
             // 启动本地视频代理（非阻塞）
             tauri::async_runtime::spawn(async {
                 let _ = proxy::start().await;
+            });
+            // 预热源列表：TVBox 配置拉取放到启动阶段，避免首次搜索额外等待
+            tauri::async_runtime::spawn(async {
+                let _ = sources::collect_sources().await;
+            });
+            // 后台探活：已判定失效的源每 5 分钟轻量重试一次，成功即恢复
+            tauri::async_runtime::spawn(async {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+                ticker.tick().await; // 跳过立刻触发的那一次
+                loop {
+                    ticker.tick().await;
+                    client::recheck_unhealthy().await;
+                }
             });
             Ok(())
         })

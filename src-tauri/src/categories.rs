@@ -14,7 +14,6 @@
 //   resolve_display_name() 负责从原始名到显示名的转换。
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use crate::client::CLIENT;
 use crate::mapping;
 use crate::models::{AppleCmsResponse, SourceDef};
 use crate::source_handlers;
@@ -193,7 +192,8 @@ pub async fn build_mapping(sources: &[SourceDef]) -> Vec<CatDisplayItem> {
     // ── 2. 动态发现：查询各源 class，记录真实 type_id 与父子分类树 ──
     let mut tree: HashMap<String, Vec<String>> = HashMap::new();
 
-    // 并发拉取，避免逐个等待拖慢启动
+    // 并发拉取，避免逐个等待拖慢启动；整体设 6s 上限，
+    // 避免个别被墙且无代理的源把分类构建拖到 8s 以上（超时则退回静态映射）。
     let fetches = sources.iter().map(|src| async move {
         let url = mapping::build_api_url(
             &src.url,
@@ -205,15 +205,27 @@ pub async fn build_mapping(sources: &[SourceDef]) -> Vec<CatDisplayItem> {
             ],
         );
         let classes = async {
-            let resp = CLIENT.get(&url).send().await.ok()?;
-            let text = resp.text().await.ok()?;
+            // 双通道：被墙源的分类接口同样需要经代理才能拿到，
+            // 否则该源的二级分类会整体缺失，分类浏览可选源变少。
+            let text = crate::client::get_text(&src.url, &url).await.ok()?;
             let ac = serde_json::from_str::<AppleCmsResponse>(&text).ok()?;
             ac.class
         }
         .await;
         (src, classes)
     });
-    let results = futures::future::join_all(fetches).await;
+    let results = match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        futures::future::join_all(fetches),
+    )
+    .await
+    {
+        Ok(results) => results,
+        Err(_) => {
+            eprintln!("[categories] 分类接口拉取超时，使用静态映射");
+            Vec::new()
+        }
+    };
 
     for (src, classes) in results {
         let Some(classes) = classes else {
