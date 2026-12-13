@@ -326,7 +326,7 @@ export function DetailView({
               className="relative flex flex-1 items-center justify-center overflow-hidden"
               style={{
                 background:
-                  "linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%)",
+                  "radial-gradient(620px 360px at 50% 0%, rgba(99,102,241,0.18), transparent 70%), #050508",
               }}
             >
               <div className="flex flex-col items-center gap-4">
@@ -367,12 +367,12 @@ export function DetailView({
             top: "50%",
             transform: "translateY(-50%)",
             right: drawerOpen ? 300 : 0,
-            background: "rgba(255,255,255,0.6)",
+            background: "rgba(20,20,28,0.78)",
             backdropFilter: "blur(12px)",
             WebkitBackdropFilter: "blur(12px)",
             color: "var(--text-tertiary)",
-            borderLeft: "1px solid rgba(255,255,255,0.5)",
-            boxShadow: drawerOpen ? "-2px 0 12px rgba(0,0,0,0.04)" : "none",
+            borderLeft: "1px solid var(--border)",
+            boxShadow: drawerOpen ? "-2px 0 12px rgba(0,0,0,0.3)" : "none",
             opacity: drawerOpen ? 0.6 : 0.4,
           }}
           onMouseEnter={(e) => (e.currentTarget.style.opacity = "1")}
@@ -420,7 +420,7 @@ export function DetailView({
               {detail.poster && (
                 <div
                   className="shrink-0"
-                  style={{ filter: "drop-shadow(0 8px 24px rgba(0,0,0,0.12))" }}
+                  style={{ filter: "drop-shadow(0 8px 24px rgba(0,0,0,0.45))" }}
                 >
                   <ProxiedImg
                     src={detail.poster}

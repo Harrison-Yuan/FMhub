@@ -25,6 +25,24 @@ function iconPath(name: string): string {
   return CATEGORY_ICONS[name] || "M7 4v16l13-8z";
 }
 
+function NavIcon({ d }: { d: string }) {
+  return (
+    <svg
+      className="nav-icon"
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+    >
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={1.5}
+        d={d}
+      />
+    </svg>
+  );
+}
+
 export function SidebarMenu({
   categories,
   activeCat,
@@ -37,177 +55,67 @@ export function SidebarMenu({
 }: Props) {
   return (
     <aside
-      className="flex shrink-0 flex-col overflow-hidden"
-      style={{
-        width: 200,
-        borderRight: "1px solid var(--border)",
-        background: "rgba(255,255,255,0.5)",
-      }}
+      className="sidebar-shell flex shrink-0 flex-col overflow-hidden"
+      style={{ width: 228 }}
     >
-      {/* Logo */}
-      <div className="flex items-center gap-2.5 px-5 py-5">
-        <div
-          className="flex h-8 w-8 items-center justify-center rounded-xl"
-          style={{ background: "var(--gradient-logo)" }}
-        >
-          <svg
-            className="h-4 w-4 text-white"
-            fill="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l6 4.5-6 4.5z" />
-          </svg>
-        </div>
-        <span
-          className="text-[16px] font-bold tracking-tight"
-          style={{ color: "var(--foreground)" }}
-        >
-          追剧
+      {/* 品牌 */}
+      <div className="flex items-center gap-2.5 px-4 pb-4 pt-5">
+        <img
+          src="/app-icon.svg"
+          alt="FM"
+          className="brand-mark h-7 w-7 rounded-[8px]"
+        />
+        <span className="brand-text flex items-baseline gap-1.5">
+          <b>FM</b>
+          <small>Media</small>
         </span>
       </div>
 
-      {/* Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 pb-4">
-        <div
-          className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider"
-          style={{ color: "var(--text-tertiary)" }}
-        >
-          导航
-        </div>
-        <div className="flex flex-col gap-1">
-          {/* Home */}
+      <nav className="flex-1 overflow-y-auto px-2.5 pb-4">
+        <div className="sidebar-label mb-2 px-2.5">导航</div>
+        <div className="flex flex-col gap-0.5">
           <button
             onClick={onSelectHome}
-            className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition-all duration-200"
-            style={{
-              background: homeActive ? "rgba(0,122,255,0.08)" : "transparent",
-              color: homeActive ? "var(--primary)" : "var(--foreground)",
-            }}
+            className={`nav-item ${homeActive ? "active" : ""}`}
           >
-            <span
-              className="flex h-7 w-7 items-center justify-center rounded-lg"
-              style={{
-                background: homeActive ? "var(--blue-bg)" : "var(--secondary)",
-              }}
-            >
-              <svg
-                className="h-3.5 w-3.5"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={1.5}
-                  d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"
-                />
-              </svg>
-            </span>
+            <NavIcon d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
             <span>首页</span>
           </button>
         </div>
 
-        {/* Divider */}
-        <div className="my-3 px-2">
-          <div style={{ height: 1, background: "var(--border)" }} />
-        </div>
+        <div className="sidebar-divider my-3.5 mx-2.5" />
 
-        {/* Category section header */}
-        <div
-          className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider"
-          style={{ color: "var(--text-tertiary)" }}
-        >
-          分类
-        </div>
-        <div className="flex flex-col gap-1">
+        <div className="sidebar-label mb-2 px-2.5">分类</div>
+        <div className="flex flex-col gap-0.5">
           {categories
             .filter((cat) => cat.type_pid === 0)
             .map((cat) => {
-            const isActive = !homeActive && activeCat?.type_id === cat.type_id;
-            return (
-              <button
-                key={cat.type_id}
-                onClick={() => onSelectCat(cat)}
-                className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition-all duration-200"
-                style={{
-                  background: isActive ? "rgba(0,122,255,0.08)" : "transparent",
-                  color: isActive ? "var(--primary)" : "var(--foreground)",
-                }}
-              >
-                <span
-                  className="flex h-7 w-7 items-center justify-center rounded-lg"
-                  style={{
-                    background: isActive
-                      ? "var(--blue-bg)"
-                      : "var(--secondary)",
-                  }}
+              const isActive = !homeActive && activeCat?.type_id === cat.type_id;
+              return (
+                <button
+                  key={cat.type_id}
+                  onClick={() => onSelectCat(cat)}
+                  className={`nav-item ${isActive ? "active" : ""}`}
                 >
-                  <svg
-                    className="h-3.5 w-3.5"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={1.5}
-                      d={iconPath(cat.type_name)}
-                    />
-                  </svg>
-                </span>
-                <span>{cat.type_name}</span>
-              </button>
-            );
-          })}
+                  <NavIcon d={iconPath(cat.type_name)} />
+                  <span>{cat.type_name}</span>
+                </button>
+              );
+            })}
         </div>
 
-        {/* 插件源：AI 短剧（需代理，未开代理时置灰 + 锁）*/}
-        <div className="my-3 px-2">
-          <div style={{ height: 1, background: "var(--border)" }} />
-        </div>
-        <div
-          className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider"
-          style={{ color: "var(--text-tertiary)" }}
-        >
-          插件源
-        </div>
-        <div className="flex flex-col gap-1">
+        <div className="sidebar-divider my-3.5 mx-2.5" />
+
+        <div className="sidebar-label mb-2 px-2.5">插件源</div>
+        <div className="flex flex-col gap-0.5">
           <button
             onClick={onSelectPark}
-            className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[13px] font-medium transition-all duration-200"
-            style={{
-              background: parkActive ? "rgba(0,122,255,0.08)" : "transparent",
-              color: parkActive
-                ? "var(--primary)"
-                : parkEnabled
-                  ? "var(--foreground)"
-                  : "var(--text-tertiary)",
-              opacity: parkEnabled ? 1 : 0.6,
-            }}
+            className={`nav-item ${parkActive ? "active" : ""} ${
+              parkEnabled ? "" : "disabled"
+            }`}
             title={parkEnabled ? "AI 短剧" : "需开启代理/VPN 后使用"}
           >
-            <span
-              className="flex h-7 w-7 items-center justify-center rounded-lg"
-              style={{
-                background: parkActive ? "var(--blue-bg)" : "var(--secondary)",
-              }}
-            >
-              <svg
-                className="h-3.5 w-3.5"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={1.5}
-                  d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm5 15h6m-3-4v4"
-                />
-              </svg>
-            </span>
+            <NavIcon d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm5 15h6m-3-4v4" />
             <span className="flex-1">AI 短剧</span>
             {!parkEnabled && (
               <svg
@@ -228,6 +136,23 @@ export function SidebarMenu({
           </button>
         </div>
       </nav>
+
+      {/* 底部状态 */}
+      <div className="mt-auto border-t border-[var(--border)] px-3.5 py-3">
+        <div
+          className="flex items-center gap-2 text-[11px]"
+          style={{ color: "var(--text-tertiary)" }}
+        >
+          <span
+            className="h-1.5 w-1.5 rounded-full"
+            style={{
+              background: parkEnabled ? "var(--green)" : "var(--text-tertiary)",
+              boxShadow: parkEnabled ? "0 0 0 4px rgba(79,209,165,0.16)" : "none",
+            }}
+          />
+          {parkEnabled ? "代理已连接" : "未检测到代理"}
+        </div>
+      </div>
     </aside>
   );
 }

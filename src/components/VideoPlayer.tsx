@@ -453,7 +453,7 @@ export function VideoPlayer({
         url: src,
         type: isHls ? "m3u8" : "",
         lang: "zh-cn",
-        theme: "#007aff",
+        theme: "#6366f1",
         volume: 0.7,
         autoplay,
         autoSize: true,
@@ -835,9 +835,9 @@ export function VideoPlayer({
             }}
             className="flex items-center gap-2 rounded-xl px-5 py-2.5 text-[14px] font-semibold transition-all duration-200 active:scale-[0.95]"
             style={{
-              background: "var(--primary, #007aff)",
+              background: "var(--gradient-hero)",
               color: "#fff",
-              boxShadow: "0 4px 16px rgba(0,122,255,0.3)",
+              boxShadow: "0 12px 30px rgba(99,102,241,0.34)",
             }}
           >
             <svg

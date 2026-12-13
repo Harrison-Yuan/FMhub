@@ -2,10 +2,10 @@
 
 | 平台 | 文件 |
 |---|---|
-| macOS（Apple Silicon） | `Zhuiju_<version>_aarch64.dmg` |
-| Windows（x64） | `Zhuiju_<version>_x64-setup.exe` |
+| macOS（Apple Silicon） | `FM_<version>_aarch64.dmg` |
+| Windows（x64） | `FM_<version>_x64-setup.exe` |
 
-- macOS：双击 DMG，把「追剧」拖进 Applications。
+- macOS：双击 DMG，把 FM 拖进 Applications。
 - Windows：双击 `x64-setup.exe` 安装，默认装到当前用户目录，无需管理员权限。
 
 ## 系统要求
@@ -19,7 +19,7 @@
 当前构建未做 Apple 签名与公证，首次打开如提示「已损坏」或「无法验证开发者」，执行：
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/追剧.app
+xattr -dr com.apple.quarantine /Applications/FM.app
 ```
 
 或右键 App → 打开 → 仍要打开。

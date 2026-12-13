@@ -39,7 +39,7 @@ export function EpisodeGrid({
             className="rounded px-2 py-0.5 text-[11px] font-medium transition-all duration-200 active:scale-[0.95]"
             style={{
               border: "1px solid var(--border)",
-              color: "var(--primary)",
+              color: "var(--blue)",
               background: "var(--card)",
               boxShadow: "var(--shadow-3d-sm)",
             }}
@@ -64,20 +64,20 @@ export function EpisodeGrid({
                       ? "1px solid var(--primary)"
                       : "1px solid var(--border)",
                     background: isActive
-                      ? "rgba(0,122,255,0.06)"
+                      ? "rgba(99,102,241,0.16)"
                       : "var(--card)",
-                    color: isActive ? "var(--primary)" : "var(--foreground)",
+                    color: isActive ? "var(--blue)" : "var(--foreground)",
                     boxShadow: isActive
-                      ? "0 2px 8px rgba(0,122,255,0.15), 0 1px 3px rgba(0,122,255,0.08)"
+                      ? "0 2px 10px rgba(99,102,241,0.22), inset 0 0 0 1px rgba(129,140,248,0.24)"
                       : "var(--shadow-3d-sm)",
                     transform: isActive ? "scale(1.02)" : "scale(1)",
                   }}
                   onMouseEnter={(e) => {
                     if (!isActive) {
-                      e.currentTarget.style.borderColor = "var(--primary)";
-                      e.currentTarget.style.background = "var(--card)";
+                      e.currentTarget.style.borderColor = "rgba(129,140,248,0.55)";
+                      e.currentTarget.style.background = "rgba(255,255,255,0.06)";
                       e.currentTarget.style.boxShadow =
-                        "0 4px 12px rgba(0,122,255,0.12), var(--shadow-3d-sm)";
+                        "0 6px 16px rgba(99,102,241,0.16)";
                       e.currentTarget.style.transform = "translateY(-1px)";
                     }
                   }}
@@ -108,14 +108,14 @@ export function EpisodeGrid({
                 className="rounded-full px-4 py-1.5 text-[12px] font-medium transition-all duration-200 active:scale-[0.95]"
                 style={{
                   border: "1px solid var(--border)",
-                  color: "var(--primary)",
+                  color: "var(--blue)",
                   background: "var(--card)",
                   boxShadow: "var(--shadow-3d-sm)",
                 }}
                 onMouseEnter={(e) => {
                   e.currentTarget.style.boxShadow =
-                    "0 4px 16px rgba(0,122,255,0.15)";
-                  e.currentTarget.style.borderColor = "var(--primary)";
+                    "0 4px 16px rgba(99,102,241,0.22)";
+                  e.currentTarget.style.borderColor = "rgba(129,140,248,0.55)";
                 }}
                 onMouseLeave={(e) => {
                   e.currentTarget.style.boxShadow = "var(--shadow-3d-sm)";

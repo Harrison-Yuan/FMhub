@@ -66,7 +66,7 @@ export function SearchBar({
               onQueryChange("");
               inputRef.current?.focus();
             }}
-            className="absolute right-2.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full transition-colors hover:bg-black/10"
+            className="absolute right-2.5 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-full transition-colors hover:bg-white/10"
             style={{ color: "var(--text-tertiary)" }}
             title="清空（Esc）"
             aria-label="清空搜索"

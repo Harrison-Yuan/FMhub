@@ -589,7 +589,7 @@ export function SearchView({
                           </button>
                         </div>
                         <p
-                          className="mt-2 truncate text-[13px] font-medium group-hover:text-[var(--primary)]"
+                          className="mt-2 truncate text-[13px] font-medium group-hover:text-[var(--blue)]"
                           style={{ color: "var(--foreground)" }}
                         >
                           {entry.title}

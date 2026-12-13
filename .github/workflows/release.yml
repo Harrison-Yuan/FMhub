@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  APP_NAME: "追剧"
+  APP_NAME: "FM"
 
 jobs:
   macos:
@@ -190,12 +190,12 @@ jobs:
           mkdir -p "$OUT"
 
           hdiutil create \
-            -volname "Zhuiju" \
+            -volname "FM" \
             -srcfolder "$STAGE" \
             -fs HFS+ \
             -format UDZO \
             -ov \
-            "$OUT/Zhuiju_${VERSION}_aarch64.dmg"
+            "$OUT/FM_${VERSION}_aarch64.dmg"
 
           rm -rf "$STAGE"
           ls -lh "$OUT"
@@ -223,7 +223,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          name: 追剧 ${{ env.TAG }}
+          name: FM ${{ env.TAG }}
           draft: false
           prerelease: false
           allow_updates: true

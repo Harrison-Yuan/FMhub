@@ -43,7 +43,7 @@ export function ToastContainer() {
   return (
     <div className="fixed bottom-6 right-6 z-[9999] flex flex-col gap-2" style={{ maxWidth: 360 }}>
       {messages.map((m) => {
-        const bgMap: Record<string, string> = {
+        const accentMap: Record<string, string> = {
           error: "var(--destructive)",
           success: "var(--green)",
           info: "var(--blue)",
@@ -51,13 +51,21 @@ export function ToastContainer() {
         return (
           <div
             key={m.id}
-            className="animate-slide-up rounded-2xl px-4 py-3 text-[15px] font-medium text-white shadow-xl"
+            className="animate-slide-up flex items-start gap-2.5 rounded-2xl px-4 py-3 text-[13px] font-medium shadow-xl"
             style={{
-              background: bgMap[m.type] || "var(--blue)",
+              background: "rgba(20,20,28,0.92)",
+              border: "1px solid var(--border)",
+              color: "var(--foreground)",
               backdropFilter: "blur(20px)",
-              lineHeight: 1.4,
+              WebkitBackdropFilter: "blur(20px)",
+              boxShadow: "0 24px 60px rgba(0,0,0,0.55)",
+              lineHeight: 1.5,
             }}
           >
+            <span
+              className="mt-[6px] h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ background: accentMap[m.type] || "var(--blue)" }}
+            />
             {m.text}
           </div>
         );

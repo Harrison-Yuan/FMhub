@@ -150,7 +150,7 @@ jobs:
             exit "$status"
           fi
 
-      # 产品名是中文，安装包默认文件名也是中文；统一改名为 ASCII，便于下载与跨平台脚本取用
+      # NSIS 默认文件名带产品名与版本格式，统一改名为 FM_<version>_x64-setup.exe，便于下载与跨平台脚本取用
       - name: Collect artifact and checksums
         shell: pwsh
         run: |
@@ -163,7 +163,7 @@ jobs:
           $exe = Get-ChildItem -Path $src -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $exe) { throw "未找到 NSIS 安装包：$src" }
 
-          $name = "Zhuiju_${version}_x64-setup.exe"
+          $name = "FM_${version}_x64-setup.exe"
           $dst = Join-Path $out $name
           Copy-Item $exe.FullName -Destination $dst -Force
 
@@ -177,7 +177,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          name: 追剧 ${{ env.TAG }}
+          name: FM ${{ env.TAG }}
           draft: false
           prerelease: false
           allow_updates: true

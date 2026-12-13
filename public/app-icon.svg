@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- 由 tools/gen_icon.py 生成，与打包图标同源，请勿手改 -->
+  <defs>
+    <linearGradient id="zj-g" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0.00" stop-color="#0A84FF"/>
+      <stop offset="0.52" stop-color="#5856D6"/>
+      <stop offset="1.00" stop-color="#BF5AF2"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14.43" fill="url(#zj-g)"/>
+  <path d="M11.84 19.20 L11.84 44.80" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+  <path d="M11.84 19.20 L24.32 19.20" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+  <path d="M11.84 32.00 L21.76 32.00" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+  <path d="M35.84 19.20 L35.84 44.80" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+  <path d="M52.16 19.20 L52.16 44.80" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+  <path d="M35.84 19.20 L44.03 35.52" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+  <path d="M44.03 35.52 L52.16 19.20" stroke="#FFFFFF" stroke-width="7.04" stroke-linecap="round"/>
+</svg>

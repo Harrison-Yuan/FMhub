@@ -92,7 +92,7 @@ export function Chip({
       style={{
         background: active ? "var(--primary)" : "var(--secondary)",
         color: active ? "#fff" : "var(--text-secondary)",
-        boxShadow: active ? "0 6px 16px rgba(0,122,255,0.25)" : "none",
+        boxShadow: active ? "0 6px 16px rgba(99,102,241,0.28)" : "none",
       }}
     >
       {children}
@@ -191,7 +191,7 @@ export function GroupGrid({
             </div>
             <div className="space-y-1 p-3">
               <p
-                className="line-clamp-2 text-[14px] font-semibold leading-snug transition-colors duration-200 group-hover:text-[var(--primary)]"
+                className="line-clamp-2 text-[14px] font-semibold leading-snug transition-colors duration-200 group-hover:text-[var(--blue)]"
                 style={{ color: "var(--foreground)" }}
               >
                 {group.title}
@@ -285,7 +285,7 @@ export function EmptyState({
         <button
           onClick={action.onClick}
           className="mt-5 rounded-full px-4 py-2 text-[13px] font-medium text-white transition-transform active:scale-[0.97]"
-          style={{ background: "var(--primary)" }}
+          style={{ background: "var(--gradient-hero)" }}
         >
           {action.label}
         </button>

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="https://coresg-normal.trae.ai/api/ide/v1/text_to_image?prompt=A+modern%2C+minimalist+app+icon+for+a+video+streaming+desktop+application+named+%22%E8%BF%BD%E5%89%A7%22+with+a+play+button+and+film+clapperboard+motif%2C+Apple-style+flat+design%2C+vibrant+blue+gradient+%23007aff+to+%235856d6+background%2C+white+foreground+symbol%2C+sleek+and+polished+high-end+look&image_size=square_hd" width="120" height="120" alt="追剧">
+  <img src="src-tauri/icons/icon.png" width="120" height="120" alt="FM">
 </p>
 
-<h1 align="center">追剧 · Awesome 追剧</h1>
+<h1 align="center">FM</h1>
 
 <p align="center">
   <strong>多源聚合视频搜索桌面应用</strong>
@@ -14,13 +14,13 @@
 > 本应用仅供学习和研究用途。应用本身不存储、不托管、不传播任何视频内容，仅作为搜索工具聚合展示来自公开第三方接口的数据。所有视频内容的版权归原始权利人所有。用户应遵守所在地法律法规，仅用于合法目的。如有侵权，请联系相关资源站处理。使用本应用即代表同意上述条款。
 
 <p align="center">
-  <a href="https://github.com/Harrison-Yuan/awesome-zhuiju-free/releases">
-    <img src="https://img.shields.io/github/v/release/Harrison-Yuan/awesome-zhuiju-free?style=flat&label=最新版本&color=007aff" alt="Release">
+  <a href="https://github.com/Harrison-Yuan/FMhub/releases">
+    <img src="https://img.shields.io/github/v/release/Harrison-Yuan/FMhub?style=flat&label=最新版本&color=007aff" alt="Release">
   </a>
-  <a href="https://github.com/Harrison-Yuan/awesome-zhuiju-free/actions/workflows/build.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/Harrison-Yuan/awesome-zhuiju-free/build.yml?style=flat&label=构建状态&color=34c759" alt="Build">
+  <a href="https://github.com/Harrison-Yuan/FMhub/actions/workflows/release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/Harrison-Yuan/FMhub/release.yml?style=flat&label=构建状态&color=34c759" alt="Build">
   </a>
-  <a href="https://github.com/Harrison-Yuan/awesome-zhuiju-free/blob/main/LICENSE">
+  <a href="https://github.com/Harrison-Yuan/FMhub/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat&color=ff9500" alt="License">
   </a>
   <img src="https://img.shields.io/badge/tauri-2.0-5856d6?style=flat" alt="Tauri">
@@ -31,9 +31,11 @@
 <p align="center">
   <a href="#features">功能</a> ·
   <a href="#screenshots">截图</a> ·
+  <a href="#download">下载</a> ·
   <a href="#quick-start">快速开始</a> ·
   <a href="#tech-stack">技术栈</a> ·
   <a href="#architecture">架构</a> ·
+  <a href="#sources">数据源</a> ·
   <a href="#faq">常见问题</a>
 </p>
 
@@ -41,67 +43,88 @@
 
 ## 功能
 
-- **多源聚合搜索** — 同时搜索量子、非凡、红牛、短剧等多家资源站，结果聚合去重排序
-- **分类发现** — 按电影、电视剧、综艺、动漫、短剧分类浏览，智能映射各源分类ID
-- **ArtPlayer 最强播放器** — 集成 ArtPlayer 5，支持倍速、画中画、截图、AirPlay、弹幕
-- **弹幕系统** — 支持自部署 Cloudflare Workers 弹幕源，自动匹配当前视频弹幕，SQLite 本地缓存
-- **跨源剧集** — 自动聚合多源的剧集信息，一键切换播放源
-- **增量搜索** — 先到先返，首批结果毫秒级展示，后续源逐步追加
-- **源健康管理** — 自动检测源可用性，连续失败暂停查询，5分钟自动恢复
-- **Apple HIG 设计** — 遵循 Apple 人机界面指南，明亮优雅的界面风格
-- **本地代理绕过系统代理** — 内置 HTTP 代理直连视频 CDN，不受 VPN/Clash 代理影响
-- **虚拟网卡模式检测** — 自动检测 Clash TUN/Surge 模式并提示用户配置直连规则
-- **无限滚动** — 客户端分片加载，平滑滚动浏览全部结果
-- **跨平台** — 支持 macOS、Windows、Linux
+- **多源聚合搜索** — 并行查询十余家 Apple CMS 资源站，结果按片名去重分组、按相关性排序
+- **增量返回** — 先到先返，首批结果立即展示，后续源通过事件逐步追加，无需等待全部返回
+- **分类发现** — 电影、电视剧、综艺、动漫、短剧五大类，二级分类由各源 `class` 接口动态构建（跨源 type_id 不通用，静态表只做兜底）
+- **ArtPlayer 播放器** — 倍速、画中画、截图、AirPlay、清晰度切换；m3u8 走 hls.js（worker + 大缓冲），失败自动回退原生
+- **弹幕系统** — 自部署 Cloudflare Workers 弹幕源，按片名与集数自动匹配，SQLite 本地缓存 24 小时
+- **跨源剧集与自动换源** — 同一部片聚合多个来源，可手动切换；播放失败或首帧超时（12s）时自动换线路、再换源，并回到同一集
+- **自动连播** — 播完接下一集，支持上一集/下一集按钮与 `Alt + ←/→`，开关状态本地记忆
+- **继续观看** — 记录最近观看与每集播放进度，重开自动续播，支持悬停删除
+- **本地视频代理** — 内置 HTTP 代理直连 CDN，绕过系统代理；自动注入 Referer 与 CDN 鉴权头，m3u8 改写时随分片透传
+- **代理模式检测** — 识别环境变量 / TUN 虚拟网卡 / macOS 系统代理（`scutil`），据此门控扩展源入口并给出提示
+- **扩展源运行时** — 以 QuickJS 沙箱加载插件脚本接入额外视频源，常驻引擎池复用（冷启动 4.8s → 复用 409ms）
+- **无限滚动** — 分组卡片按页分片渲染，滚动到底自动追加，进入详情时暂停后台翻页
+- **Apple HIG 界面** — 明亮风格的自绘组件，详情为覆盖层，返回时保留分类与滚动位置
 
 ## 截图
 
 <p align="center">
-  <img src="screenshots/discover.png" width="100%" alt="发现页">
+  <img src="screenshots/discover.png" width="100%" alt="首页">
   <br>
-  <em>发现页 - 分类浏览与搜索入口</em>
+  <em>首页 — 分类浏览与搜索入口</em>
 </p>
 
 <p align="center">
   <img src="screenshots/search-results.png" width="100%" alt="搜索结果页">
   <br>
-  <em>搜索结果 - 多源聚合展示</em>
+  <em>搜索结果 — 多源聚合、同名去重分组</em>
 </p>
 
 <p align="center">
   <img src="screenshots/detail.png" width="100%" alt="详情与播放">
   <br>
-  <em>详情页与视频播放</em>
+  <em>详情页 — 播放器、剧集列表与来源切换</em>
 </p>
+
+## 下载
+
+从 [Releases](https://github.com/Harrison-Yuan/FMhub/releases) 下载最新版本：
+
+| 平台 | 文件 |
+|------|------|
+| macOS（Apple Silicon） | `FM_<version>_aarch64.dmg` |
+| Windows（x64） | `FM_<version>_x64-setup.exe` |
+
+- 每个 Release 附带 `SHA256SUMS-macos.txt` / `SHA256SUMS-windows.txt`，可用 `shasum -a 256 -c` 校验。
+- macOS 未做签名与公证，首次打开如提示「已损坏」，执行：
+
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/FM.app
+  ```
+
+  或右键 App → 打开 → 仍要打开。
+- Windows 安装包为当前用户安装（无需管理员权限）；未做代码签名，SmartScreen 提示时选择「更多信息 → 仍要运行」。
+
+### 系统要求
+
+- macOS 12 及以上，Apple Silicon（M 系列）芯片
+- Windows 10 / 11（x64），需系统自带 WebView2 运行时（Win11 自带，Win10 通常随 Edge 安装）
+- 需要能访问视频采集源与视频 CDN 的网络环境
 
 ## 快速开始
 
-### 下载
-
-从 [Releases](https://github.com/Harrison-Yuan/awesome-zhuiju-free/releases) 下载对应平台的最新版本：
-
-| 平台 | 下载 |
-|------|------|
-| macOS Apple Silicon | `awesome-zhuiju-macos-arm64.dmg` |
-| macOS Intel | `awesome-zhuiju-macos-x64.dmg` |
-| Windows | `awesome-zhuiju-windows-x64.msi` |
-| Linux | `awesome-zhuiju-linux-amd64.deb` / `.AppImage` |
-
-### 从源码构建
-
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/Harrison-Yuan/awesome-zhuiju-free.git
-cd awesome-zhuiju-free/awesome-zhuiju-desktop
+git clone https://github.com/Harrison-Yuan/FMhub.git
+cd FMhub
 
-# 2. 安装依赖
-pnpm install
+# 2. 安装依赖（packageManager 锁定 pnpm 9）
+corepack enable && pnpm install
 
-# 3. 开发模式
+# 3. 开发模式（自动起 Vite + 编译 Rust + 打开窗口）
 pnpm tauri dev
 
 # 4. 构建生产版本
 pnpm tauri build
+```
+
+仅调试前端可用 `pnpm dev:web`（无 Tauri 后端，接口调用会失败）。
+
+**重新生成品牌图标**（零第三方依赖，产出 icns / ico / 各尺寸 PNG / favicon）：
+
+```bash
+python3 tools/gen_icon.py
 ```
 
 **系统依赖**（Linux）：
@@ -113,64 +136,70 @@ sudo apt-get install -y \
   librsvg2-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
 ```
 
+> Release 工作流目前只产出 macOS（aarch64）与 Windows（x64）安装包，Linux 需自行构建。
+
 ## 技术栈
 
 | 层级 | 技术 | 用途 |
 |------|------|------|
 | 桌面框架 | [Tauri 2.0](https://v2.tauri.app) | 跨平台桌面应用 |
-| 前端框架 | [React 19](https://react.dev) | UI 渲染 |
-| 样式 | [Tailwind CSS v4](https://tailwindcss.com) | 原子化样式 |
-| UI 组件 | [shadcn/ui](https://ui.shadcn.com) | 标准化组件 |
-| 播放器 | [ArtPlayer 5](https://artplayer.org) | 视频播放 |
-| 弹幕 | [artplayer-plugin-danmuku](https://github.com/zhw2590582/artplayer-plugin-danmuku) + [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) | 弹幕系统（自部署 CF Workers） |
-| HLS | [hls.js](https://github.com/video-dev/hls.js) | m3u8 流支持 |
-| 后端 | [Rust](https://www.rust-lang.org) + [reqwest](https://docs.rs/reqwest) | HTTP 客户端 |
-| 数据格式 | Apple CMS (TVBox type=1) | 视频数据源 |
+| 前端框架 | [React 19](https://react.dev) + TypeScript | UI 渲染 |
+| 构建 | [Vite 7](https://vite.dev) + [pnpm](https://pnpm.io) | 前端构建与依赖管理 |
+| 样式 | [Tailwind CSS v4](https://tailwindcss.com) | 原子化样式（组件为自绘，无第三方组件库） |
+| 播放器 | [ArtPlayer 5](https://artplayer.org) | 播放控制与自定义控件 |
+| 弹幕 | [artplayer-plugin-danmuku](https://github.com/zhw2590582/artplayer-plugin-danmuku) + [danmu_api](https://github.com/huangxd-/danmu_api) | 弹幕渲染与自部署数据源 |
+| HLS | [hls.js](https://github.com/video-dev/hls.js) | m3u8 多码率自适应 |
+| 后端 | [Rust](https://www.rust-lang.org) + [reqwest](https://docs.rs/reqwest) + [tokio](https://tokio.rs) | 并发采集、本地代理、缓存 |
+| 插件沙箱 | [rquickjs](https://github.com/DelSkayn/rquickjs) | QuickJS 运行时加载扩展源脚本 |
+| 数据格式 | Apple CMS（maccms / TVBox type=1） | 视频数据结构 |
 
 ## 架构
 
 ```
-┌─────────────────────────────────────────────────┐
-│                   Tauri Desktop                  │
-│  ┌───────────┐  ┌──────────┐  ┌──────────────┐  │
-│  │   Rust    │  │  React   │  │  ArtPlayer   │  │
-│  │  Backend  │◄─┤  Frontend│  │  + hls.js    │  │
-│  │           │  │          │  │              │  │
-│  │  Sources  │  │  Search  │  │  多码率自适应 │  │
-│  │  Priority │  │  Detail  │  │  弹幕渲染    │  │
-│  │  Health   │  │  Browse  │  │  ProxiedImg  │  │
-│  │  Proxy*   │  │  Scroll  │  │  no_proxy    │  │
-│  │  Danmaku  │  │          │  │  代理直连    │  │
-│  └─────┬─────┘  └────┬─────┘  └──────────────┘  │
-└────────┼─────────────┼──────────────────────────┘
-         │             │
-    ┌────▼─────────────▼──────┐
-    │   Apple CMS 资源站      │
-    │  量子 · 非凡 · 红牛     │
-    │  短剧 · TVBox 发现      │
-    └───────────┬─────────────┘
-                │
-    ┌───────────▼─────────────┐
-    │  Cloudflare Workers      │
-    │  (自部署 danmu_api)      │
-    │  B站/优酷/腾讯弹幕源     │
-    └─────────────────────────┘
-    ▲ *Proxy with no_proxy()
-    └── API直连CDN；弹幕走Clash
+┌───────────────────────────────────────────────────────┐
+│                     Tauri Desktop                     │
+│  ┌────────────┐   ┌───────────┐   ┌────────────────┐  │
+│  │    Rust    │   │  React 19 │   │   ArtPlayer    │  │
+│  │   Backend  │◄──┤  Frontend │   │   + hls.js     │  │
+│  │            │   │           │   │                │  │
+│  │ sources    │   │ 搜索/分组 │   │ 多码率自适应   │  │
+│  │ search     │   │ 详情覆盖层│   │ 弹幕渲染       │  │
+│  │ categories │   │ 无限滚动  │   │ 窗口全屏       │  │
+│  │ park 引擎池│   │ 继续观看  │   │                │  │
+│  │ proxy      │   └───────────┘   └────────────────┘  │
+│  │ danmaku    │                                       │
+│  └─────┬──────┘                                       │
+└────────┼──────────────────────────────────────────────┘
+         │
+    ┌────▼──────────────────┐   ┌───────────────────────┐
+    │  Apple CMS 资源站     │   │ QuickJS 插件源        │
+    │  无尽 · 非凡 · 量子   │   │ 沙箱内解析站点目录    │
+    │  索尼 · 如意 · 天涯…  │   │ 需系统代理可达        │
+    │  TVBox 动态发现       │   └───────────┬───────────┘
+    └────┬──────────────────┘               │
+         │                                  │
+    ┌────▼──────────────────┐   ┌───────────▼───────────┐
+    │  本地 HTTP 代理       │   │ Cloudflare Workers    │
+    │  直连 CDN + 鉴权头    │   │ （自部署 danmu_api）  │
+    └───────────────────────┘   └───────────────────────┘
 ```
+
+- **API 请求**：走 `CLIENT` 直连采集源；扩展源请求走带系统代理的 `PARK_CLIENT`。
+- **视频与海报**：统一经内置代理（`127.0.0.1:<port>/proxy`）取流，绕过系统 HTTP 代理，避免 Clash 规则把 CDN 绕远。
+- **TUN 模式**：虚拟网卡代理会拦截本地回环，检测到后在播放器顶部提示配置直连规则。
 
 ### 数据流
 
 ```
-用户搜索 ──→ search_video ──→ 并行查所有源
+用户搜索 ──→ search_video ──→ 并行查询全部健康源
                 │
-        ┌───────┴────────┐
-        │  Channel (mpsc) │
-        └───────┬────────┘
+        ┌───────┴─────────┐
+        │ Channel (mpsc)  │
+        └───────┬─────────┘
                 │
    ┌────────────┴────────────┐
-   │ Phase 1: 等首个源有数据  │
-   │ → 排序去重 → 立即返回     │
+   │ Phase 1: 等首个源有数据 │
+   │ → 排序去重 → 立即返回   │
    ├─────────────────────────┤
    │ Phase 2: 后台继续收     │
    │ → emit("search-update") │
@@ -183,86 +212,102 @@ sudo apt-get install -y \
 
 ## 数据源
 
-应用聚合了以下 Apple CMS (TVBox type=1) 资源站：
+内置 12 个 Apple CMS（maccms）采集接口：
 
 | 数据源 | 类型 | 说明 |
 |--------|------|------|
-| 量子资源 | 内置 | 稳定，内容全面 |
-| 非凡资源 | 内置 | 稳定，电影资源丰富 |
-| 红牛资源 | 内置 | 稳定，支持多码率 |
-| 短剧资源 | 内置 | 短剧专用 |
-| TVBox 发现源 | 动态 | 从 TVBox 配置自动发现 |
+| 无尽资源 / 非凡资源 / 量子资源 | 内置 | 内容全、稳定性好，优先参与首批返回 |
+| 索尼资源 / 如意资源 / 天涯资源 | 内置 | 电影与剧集覆盖互补 |
+| 1080资源 / 百度采集 / 火狐资源 | 内置 | 补充同名影片的可播线路 |
+| U酷资源 / ikun资源 / 电影天堂 | 内置 | 多码率与短剧补充 |
+| TVBox 发现源 | 动态 | 从 TVBox 配置中自动发现 `type=1` 接口 |
+| AI 短剧（插件源） | 插件 | QuickJS 沙箱加载插件脚本，需开启系统代理后入口才可用 |
 
-> 所有数据均来自公开的 Apple CMS 接口，应用仅做聚合展示，不存储任何视频内容。
+> 所有数据均来自公开的采集接口，应用仅做聚合展示，不存储任何视频内容。
+>
+> 网络通道：每个源都是「直连优先，失败且检测到系统代理时自动切代理」，并把结果记入
+> `~/.awesome-zhuiju/source-health.json`，下次直接按已验证的通道访问。国内可直连的源
+> 不会被代理拖慢，需要代理的源也能在有代理时正常使用。
+>
+> 源健康策略：连续失败 3 次的源暂停参与查询，5 分钟后自动重试。
+
+新增数据源：在 `src-tauri/src/sources.rs` 的 `BUILTIN_SOURCES` 中添加条目，接口格式见 [API.md](./API.md)。
 
 ## 常见问题
 
 <details>
 <summary><strong>视频播放失败？</strong></summary>
 
-播放器有三层保障：
-1. **hls.js 播放**（首选，支持多码率自适应）
-2. **本地代理绕过系统代理** — 请求直连 CDN，不受 VPN/Clash HTTP 代理影响
-3. **虚拟网卡模式检测** — 检测到 Clash TUN/Surge 等虚拟网卡代理时提示用户
+应用按以下顺序自动兜底，无需手动干预：
 
-如果仍然失败，尝试：
-- 关闭系统代理/VPN
-- 切换其他视频来源（m3u8 源优先）
-- 在代理客户端中将视频 CDN 域名加入直连/绕过规则
+1. hls.js 播放（多码率自适应）→ 失败回退原生 HLS
+2. 首帧 12 秒未出画或报错 → 自动切换到同片的**其他播放线路**
+3. 线路穷尽 → 自动切换到**其他来源**，并回到当前这一集
+4. 全部失败 → 显示错误遮罩，可点「重新播放」重来，或在详情右侧手动选源
+
+仍然失败时通常是网络问题：
+- 关闭系统代理 / VPN，或在代理客户端把视频 CDN 域名加入直连/绕过规则
+- 检测到 TUN 虚拟网卡模式时播放器顶部会有提示，按提示配置直连规则
+</details>
+
+<details>
+<summary><strong>侧栏「AI 短剧」入口是灰的？</strong></summary>
+
+该入口为插件扩展源，依赖外部网络可达。应用会依次检测：环境变量（`HTTP(S)_PROXY`）、TUN 虚拟网卡、macOS 系统代理（`scutil --proxy`）。任一命中即点亮入口；开启代理后回到首页会自动复查并后台预热，无需重启应用。
 </details>
 
 <details>
 <summary><strong>搜索不到结果怎么办？</strong></summary>
 
-- 尝试更短的关键词
-- 检查网络连接（部分资源站需要直连）
-- 使用分类浏览代替关键词搜索
-- 应用会自动检测源健康状态，失败源 5 分钟后自动恢复
+- 尝试更短的关键词（部分源不支持多词精确匹配）
+- 检查网络连接：应用对每个源先直连、被墙时自动切系统代理，无需手动配置
+- 用左侧分类浏览代替关键词搜索，分类树按各源实际返回构建
+- 连续失败的源会被临时跳过（记录在本地），5 分钟后自动重试
 </details>
 
 <details>
 <summary><strong>为什么详情页只有少数几个源？</strong></summary>
 
-详情页会聚合所有可用源的同名视频。如果发现源较少：
-- 跨源标题匹配已优化（支持去空格、去标点、全角转半角）
-- 非 m3u8 的 HTML 分享源已过滤，仅保留可播放的 m3u8 源
-- 各源数据返回需要时间，稍等后台聚合完成即可
+详情页会聚合所有可用源的同名视频。源较少时：
+- 跨源标题匹配已做归一化（去空格、去标点、全角转半角），仍要求片名基本一致
+- 只保留可播放的 m3u8 线路，HTML 分享页源会被过滤
+- 各源返回需要时间，后台聚合仍在进行，稍等即可
 </details>
 
 <details>
 <summary><strong>无限滚动不加载新内容？</strong></summary>
 
-搜索结果一次性拉取后，前端按每页 20 条分片展示：
-- 后端已配置每页最多 99 条，确保尽可能多的结果
-- 滚动到底部自动展示下一批
-- 增量推送的新数据到达后，继续滚动即可查看
+搜索结果一次性拉取后按每页 20 组分片展示：
+- 后端每页最多请求 99 条，尽量拉满
+- 滚动到底部自动追加下一批；增量推送的数据到达后继续滚动即可见
+- 进入详情页时后台翻页会暂停，返回后继续
 </details>
 
 <details>
 <summary><strong>弹幕不显示 / 加载失败？</strong></summary>
 
-弹幕数据通过自部署的 Cloudflare Workers 获取。需要：
+弹幕数据通过自部署的 Cloudflare Workers 获取：
 1. 部署 [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) 到 Cloudflare Workers
-2. 在 `lib.rs` 中修改 `DANMAKU_WORKERS_BASE` 常量为你的 Workers 地址
+2. 在 `src-tauri/src/lib.rs` 中修改 `DANMAKU_WORKERS_BASE` 常量为你的 Workers 地址
 3. 建议绑定自定义域名（`*.workers.dev` 在国内可能被限速）
-4. 如果使用了系统代理（Clash），弹幕客户端会自动走代理访问 Workers（与视频源直连互不干扰）
+4. 开启系统代理时，弹幕客户端会自动走代理访问 Workers（与视频源直连互不干扰）
 
-弹幕有 SQLite 本地缓存（24 小时过期），第二次播放同一集无需远程请求。
+弹幕有 SQLite 本地缓存（24 小时过期），第二次播放同一集不再远程请求。
 </details>
 
 <details>
 <summary><strong>海报/封面不显示？</strong></summary>
 
-海报通过本地代理加载，自动绕过系统代理直连 CDN。如果仍然不显示：
-- 检查控制台输出 `[fetch] '源名' item 'xxx' has NO poster` — 如果出现说明 API 本身没返回封面
-- 首页无封面可能是资源站列表接口不返回封面字段，可以尝试使用分类浏览
-- 切换视频源（不同源的海报 URL 来源不同）
+海报统一经本地代理加载并绕过系统代理。若仍不显示：
+- 查看控制台 `[fetch] '源名' item 'xxx' has NO poster` — 出现说明接口本身没有返回封面字段
+- 列表页无封面多为采集源列表接口未带 `vod_pic`，改用分类浏览或换源即可
+- 不同源的海报域名可达性不同，切换来源通常能解决
 </details>
 
 <details>
-<summary><strong>如何添加新的资源站？</strong></summary>
+<summary><strong>如何重置播放进度与「继续观看」？</strong></summary>
 
-参考 [API.md](./API.md) 中的接口格式，在 `sources.rs` 的 `BUILTIN_SOURCES` 中添加入口，或提 issue 由社区维护映射表。
+观看进度与最近观看存在 WebView 的 `localStorage`（键名 `mediafree:*`）。悬停「继续观看」卡片右上角的删除按钮可逐条移除；清空浏览器站点数据可整体重置。
 </details>
 
 ## 贡献
@@ -271,18 +316,20 @@ sudo apt-get install -y \
 
 1. Fork 本仓库
 2. 创建特性分支：`git checkout -b feat/amazing-feature`
-3. 提交更改：`git commit -m 'feat: add amazing feature'`
+3. 提交更改：`git commit -m 'feat: add amazing feature'`（提交类型前缀会直接进入 Release 更新说明）
 4. 推送分支：`git push origin feat/amazing-feature`
 5. 提交 Pull Request
 
+发版流程：合并到 `main` 后打 `v*` tag 推送，GitHub Actions 会自动构建 macOS 与 Windows 安装包并发布 Release。
+
 ## 许可证
 
-[MIT](../LICENSE)
+[MIT](./LICENSE)
 
 ## 致谢
 
-- [Apple CMS](https://github.com/magicblack/maccms10) — 视频数据标准
+- [Apple CMS / maccms](https://github.com/magicblack/maccms10) — 视频数据标准
 - [ArtPlayer](https://artplayer.org) — 优秀的播放器
-- [huangxd-/danmu_api](https://github.com/huangxd-/danmu_api) — 弹幕聚合 API
+- [danmu_api](https://github.com/huangxd-/danmu_api) — 弹幕聚合 API
 - [TVBox](https://github.com/CatVodTVOfficial/TVBoxOSC) — 资源发现
-- [shadcn/ui](https://ui.shadcn.com) — UI 组件
+- [rquickjs](https://github.com/DelSkayn/rquickjs) / [QuickJS](https://bellard.org/quickjs/) — 插件沙箱运行时
