@@ -58,7 +58,7 @@ export function EpisodeGrid({
                 <button
                   key={`${e.url}-${i}`}
                   onClick={() => onPlay(e.url, e.label)}
-                  className="relative rounded-md px-2.5 py-1 text-[12px] font-medium transition-all duration-200 active:scale-[0.92]"
+                  className="ep-btn relative rounded-md px-2.5 py-1 text-[12px] font-medium transition-all duration-200 active:scale-[0.92]"
                   style={{
                     border: isActive
                       ? "1px solid var(--primary)"

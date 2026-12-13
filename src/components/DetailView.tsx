@@ -366,7 +366,7 @@ export function DetailView({
             width: 20,
             top: "50%",
             transform: "translateY(-50%)",
-            right: drawerOpen ? 300 : 0,
+            right: drawerOpen ? "var(--drawer-w, 300px)" : 0,
             background: "rgba(20,20,28,0.78)",
             backdropFilter: "blur(12px)",
             WebkitBackdropFilter: "blur(12px)",
@@ -403,9 +403,10 @@ export function DetailView({
         <div
           className="flex flex-col overflow-hidden transition-all duration-400 ease-[cubic-bezier(0.16,1,0.3,1)] glass-drawer"
           style={{
-            width: drawerOpen ? 300 : 0,
-            minWidth: drawerOpen ? 300 : 0,
+            width: drawerOpen ? "var(--drawer-w, 300px)" : 0,
+            minWidth: drawerOpen ? "var(--drawer-w, 300px)" : 0,
             opacity: drawerOpen ? 1 : 0,
+            visibility: drawerOpen ? "visible" : "hidden",
           }}
         >
           <div

@@ -19,6 +19,12 @@ import {
   recordRecent,
   type TitleGroup,
 } from "./lib/utils";
+import {
+  prefersTvMode,
+  setTvModePreference,
+  syncTvAttribute,
+  useTvModeNavigation,
+} from "./lib/tv";
 import "./App.css";
 
 const PAGE_SIZE = 20;
@@ -56,6 +62,39 @@ function AppInner() {
     headers?: Record<string, string>;
   } | null>(null);
   const [videoResolving, setVideoResolving] = useState(false);
+
+  // ── TV 模式：大屏布局 + 方向键焦点导航（遥控器按键与键盘一致）──
+  const [tvMode, setTvMode] = useState(() => prefersTvMode());
+  useTvModeNavigation(tvMode);
+  useEffect(() => {
+    syncTvAttribute(tvMode);
+  }, [tvMode]);
+  const toggleTvMode = useCallback(() => {
+    setTvMode((prev) => {
+      const next = !prev;
+      setTvModePreference(next);
+      return next;
+    });
+  }, []);
+
+  // 桌面端调试快捷键：不在输入框内按 T 切换 TV 模式
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      ) {
+        return;
+      }
+      if (event.key.toLowerCase() === "t") toggleTvMode();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleTvMode]);
 
   // ── 按标题聚合：多源同片只展示一张卡，详情里再切换来源 ──
   // 关键词搜索额外按相关性排序：完全匹配的「少帅」排在「少帅的娇妻」前面
@@ -339,6 +378,8 @@ function AppInner() {
           loadMore={loadMore}
           hasMore={hasMore}
           paused={!!detailState}
+          tvMode={tvMode}
+          onToggleTv={toggleTvMode}
         />
       </div>
 

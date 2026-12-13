@@ -1,6 +1,6 @@
 [package]
 name = "awesome-zhuiju-desktop"
-version = "0.5.0"
+version = "0.6.0"
 description = "FM 多源聚合视频搜索桌面端"
 authors = ["you"]
 edition = "2021"

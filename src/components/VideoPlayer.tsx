@@ -5,6 +5,7 @@ import artplayerPluginDanmuku, { type Danmu } from "artplayer-plugin-danmuku";
 import Hls from "hls.js";
 import hlsWorkerPath from "hls.js/dist/hls.worker.js?url";
 import { getProxyPort } from "../lib/api";
+import { claimTvFocus, isTvMode } from "../lib/tv";
 
 interface Props {
   url: string;
@@ -146,6 +147,19 @@ export function VideoPlayer({
   onErrorRef.current = onError;
   const onRetryRef = useRef(onRetry);
   onRetryRef.current = onRetry;
+
+  // TV 模式：Artplayer 的热键只在 isFocus 为真时生效，而它认的是「鼠标点在播放器上」。
+  // 遥控器不会点击，所以聚焦时手动置位；失焦时收回，把按键还给页面导航。
+  const setArtFocus = (value: boolean) => {
+    const art = artRef.current;
+    if (art) (art as unknown as { isFocus: boolean }).isFocus = value;
+  };
+  const claimPlayerFocus = () => {
+    const wrapper = containerRef.current?.closest<HTMLElement>("[data-tv-player]");
+    if (!wrapper) return;
+    claimTvFocus(wrapper);
+    setArtFocus(true);
+  };
 
   const [proxyPort, setProxyPort] = useState<number | null>(null);
   const [tunWarning, setTunWarning] = useState(false);
@@ -511,6 +525,8 @@ export function VideoPlayer({
       art.on("ready", () => {
         const plugin = (art as any).plugins?.artplayerPluginDanmuku;
         if (plugin) danmukuRef.current = plugin;
+        // TV 模式：进入详情即由播放器接管遥控器，方向键直接快进快退
+        if (isTvMode()) claimPlayerFocus();
       });
 
       // 出画即认定本线路可用，撤销首帧看门狗
@@ -745,7 +761,21 @@ export function VideoPlayer({
   }, [clearMetaHandler, saveProgress]);
 
   return (
-    <div className="relative h-full w-full">
+    <div
+      className="relative h-full w-full"
+      data-tv-player="1"
+      tabIndex={0}
+      onMouseDown={(event) => event.currentTarget.focus()}
+      onFocus={() => setArtFocus(true)}
+      onBlur={() => setArtFocus(false)}
+      onKeyDown={(event) => {
+        // 遥控器 OK 键：Artplayer 只绑了 Space，这里补上 Enter 播放/暂停
+        if (!isTvMode() || event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        artRef.current?.toggle();
+      }}
+    >
       {tunWarning && (
         <div
           className="absolute left-0 right-0 top-0 z-50 flex items-center gap-3 px-4 py-2 text-[12px]"

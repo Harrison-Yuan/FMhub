@@ -6,6 +6,8 @@ interface Props {
   onQueryChange: (q: string) => void;
   onSearch: () => void;
   placeholder?: string;
+  /** TV 模式下不自动聚焦，避免方向键被输入框吃掉 */
+  autoFocus?: boolean;
 }
 
 export function SearchBar({
@@ -14,13 +16,15 @@ export function SearchBar({
   onQueryChange,
   onSearch,
   placeholder = "搜索电影、剧集、演员...",
+  autoFocus = true,
 }: Props) {
   // 首屏聚焦一次，打开应用即可直接打字，省掉一次点击
   useEffect(() => {
+    if (!autoFocus) return;
     const timer = window.setTimeout(() => inputRef.current?.focus(), 120);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [autoFocus]);
 
   return (
     <div className="w-full max-w-lg">

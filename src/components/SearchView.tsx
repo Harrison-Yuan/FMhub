@@ -43,6 +43,9 @@ interface Props {
   hasMore: boolean;
   /** 详情层打开时为 true：暂停后台翻页，避免在看片时继续拉数据 */
   paused?: boolean;
+  /** TV 大屏模式：放大控件并启用方向键导航 */
+  tvMode?: boolean;
+  onToggleTv?: () => void;
 }
 
 /** 左侧固定的核心分类：只保留用户真正会逛的类目，其余交给搜索 */
@@ -65,6 +68,8 @@ export function SearchView({
   loadMore,
   hasMore,
   paused = false,
+  tvMode = false,
+  onToggleTv,
 }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -440,15 +445,18 @@ export function SearchView({
         parkEnabled={parkEnabled === true}
         parkActive={view === "park"}
         onSelectPark={handleParkClick}
+        tvMode={tvMode}
+        onToggleTv={onToggleTv}
       />
 
       <main className="flex flex-1 flex-col overflow-hidden">
         {/* ── 顶部：搜索 + 源状态 ── */}
-        <div className="flex items-center gap-4 px-8 pb-2 pt-5">
+        <div className="tv-header flex items-center gap-4 px-8 pb-2 pt-5">
           <SearchBar
             inputRef={inputRef}
             query={query}
             onQueryChange={onQueryChange}
+            autoFocus={!tvMode}
             onSearch={() => {
               // 插件源视图内搜索＝在该源里搜，与其他分类「当前范围内搜索」的直觉一致
               if (view === "park") {
@@ -535,7 +543,7 @@ export function SearchView({
                         onKeyDown={(e) => {
                           if (e.key === "Enter") openRecent(entry);
                         }}
-                        className="group w-[132px] shrink-0 cursor-pointer text-left"
+                        className="group tv-recent w-[132px] shrink-0 cursor-pointer text-left"
                       >
                         <div
                           className="relative overflow-hidden rounded-xl"

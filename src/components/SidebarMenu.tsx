@@ -10,6 +10,9 @@ interface Props {
   parkEnabled: boolean;
   parkActive: boolean;
   onSelectPark: () => void;
+  /** TV 大屏模式开关 */
+  tvMode?: boolean;
+  onToggleTv?: () => void;
 }
 
 const CATEGORY_ICONS: Record<string, string> = {
@@ -52,12 +55,11 @@ export function SidebarMenu({
   parkEnabled,
   parkActive,
   onSelectPark,
+  tvMode = false,
+  onToggleTv,
 }: Props) {
   return (
-    <aside
-      className="sidebar-shell flex shrink-0 flex-col overflow-hidden"
-      style={{ width: 228 }}
-    >
+    <aside className="sidebar-shell flex shrink-0 flex-col overflow-hidden">
       {/* 品牌 */}
       <div className="flex items-center gap-2.5 px-4 pb-4 pt-5">
         <img
@@ -137,10 +139,32 @@ export function SidebarMenu({
         </div>
       </nav>
 
-      {/* 底部状态 */}
+      {/* 底部：TV 模式开关 + 代理状态 */}
       <div className="mt-auto border-t border-[var(--border)] px-3.5 py-3">
+        {onToggleTv && (
+          <button
+            onClick={onToggleTv}
+            className={`sidebar-tv-toggle ${tvMode ? "on" : ""}`}
+            title="切换 TV 大屏模式（快捷键 T）"
+          >
+            <svg
+              className="h-4 w-4"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={1.6}
+                d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm5 15h6m-3-4v4"
+              />
+            </svg>
+            <span>{tvMode ? "退出 TV 模式" : "TV 模式"}</span>
+          </button>
+        )}
         <div
-          className="flex items-center gap-2 text-[11px]"
+          className="mt-2.5 flex items-center gap-2 text-[11px]"
           style={{ color: "var(--text-tertiary)" }}
         >
           <span

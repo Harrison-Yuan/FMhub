@@ -88,7 +88,7 @@ export function Chip({
   return (
     <button
       onClick={onClick}
-      className="rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-all duration-200 active:scale-[0.97]"
+      className="tv-chip rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-all duration-200 active:scale-[0.97]"
       style={{
         background: active ? "var(--primary)" : "var(--secondary)",
         color: active ? "#fff" : "var(--text-secondary)",
@@ -102,7 +102,7 @@ export function Chip({
 
 export function SkeletonGrid() {
   return (
-    <div className="grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+    <div className="tv-grid grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
       {Array.from({ length: 10 }).map((_, i) => (
         <div key={i} className="space-y-3">
           <div
@@ -127,7 +127,7 @@ export function GroupGrid({
   onSelect: (group: TitleGroup) => void;
 }) {
   return (
-    <div className="stagger-enter grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+    <div className="tv-grid stagger-enter grid grid-cols-2 gap-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
       {groups.map((group) => (
         <button
           key={group.key}
