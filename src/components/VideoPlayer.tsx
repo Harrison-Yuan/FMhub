@@ -470,7 +470,11 @@ export function VideoPlayer({
         theme: "#6366f1",
         volume: 0.7,
         autoplay,
-        autoSize: true,
+        // 不要开 autoSize：它按视频比例把 .art-video-player 的高度压成百分比，
+        // 而播放器只有 margin: 0 auto（仅水平居中），竖屏或非 16:9 容器里
+        // 画面会贴着顶部、下方留大片黑边。保持填满容器，让 <video> 自己
+        // 用 object-fit: contain 居中留黑边。
+        autoSize: false,
         autoMini: true,
         backdrop: true,
         mutex: true,
