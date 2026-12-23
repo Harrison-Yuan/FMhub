@@ -126,7 +126,7 @@ jobs:
 
       - name: Init Android project
         working-directory: src-tauri
-        run: tauri android init --apk --config "$RUNNER_TEMP/tauri.android.conf.json"
+        run: tauri android init --ci --config "$RUNNER_TEMP/tauri.android.conf.json"
 
       # 三处必须打的补丁：明文流量（本地视频代理走 http://127.0.0.1）、
       # 电视桌面入口（LEANBACK）、正式签名（模板默认用 debug key）
@@ -202,7 +202,7 @@ jobs:
           set +e
           tauri android build \
             --apk \
-            --target arm64-v8a,armeabi-v7a \
+            --target aarch64 armv7 \
             --config "$RUNNER_TEMP/tauri.android.conf.json" 2>&1 | tee android-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
