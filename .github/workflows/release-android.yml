@@ -61,25 +61,31 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Export NDK_HOME
+      # 用 ubuntu-latest 预装的 Android SDK：android-actions/setup-android@v3 会调用
+      # Google 已移除的 legacy `tools` 包，必然失败。
+      # Tauri CLI 2.11 要求 NDK 29.0.13846066，镜像里没有就现装。
+      - name: Setup Android SDK + NDK
         run: |
           set -euo pipefail
-          if [ -n "${NDK_HOME:-}" ]; then
-            echo "NDK_HOME already set: $NDK_HOME"
-          elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
-            echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
-          else
-            latest="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)"
-            echo "NDK_HOME=$latest" >> "$GITHUB_ENV"
-            echo "ANDROID_NDK_HOME=$latest" >> "$GITHUB_ENV"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          test -d "$SDK" || { echo "::error title=no sdk::找不到预装的 Android SDK"; exit 1; }
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "SDK=$SDK"; ls "$SDK"
+          echo "--- 已装的 NDK:"; ls "$SDK/ndk" 2>/dev/null || true
+
+          NDK_VERSION="29.0.13846066"
+          if [ ! -d "$SDK/ndk/$NDK_VERSION" ]; then
+            SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            test -x "$SM" || { echo "::error title=no sdkmanager::找不到 sdkmanager"; ls "$SDK"/cmdline-tools 2>/dev/null; exit 1; }
+            yes | "$SM" --sdk_root="$SDK" --licenses >/dev/null 2>&1 || true
+            "$SM" --sdk_root="$SDK" --install "ndk;$NDK_VERSION" "platform-tools" 2>&1 | tail -20
+            test -d "$SDK/ndk/$NDK_VERSION" || { echo "::error title=no ndk::NDK $NDK_VERSION 安装失败"; exit 1; }
           fi
-          ls -d "${NDK_HOME:-$ANDROID_HOME"/ndk/*} || {
-            echo "::error title=no ndk::找不到 Android NDK，无法交叉编译 Rust"
-            exit 1
-          }
+          echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
