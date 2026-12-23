@@ -197,6 +197,18 @@ jobs:
               }
           }
           KTS
+          else
+            cat >> "$GRADLE" <<'KTS'
+
+          android {
+              buildTypes {
+                  getByName("release") {
+                      // 模板的 release 没有签名配置，会产出 unsigned.apk；退回 debug 签名保证能装
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+          }
+          KTS
           fi
 
           echo "===== AndroidManifest.xml ====="
