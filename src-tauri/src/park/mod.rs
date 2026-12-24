@@ -16,7 +16,7 @@ pub mod engine;
 mod host;
 mod pool;
 
-use crate::models::{EpisodeItem, SourceInfo, VideoDetail, VideoItem};
+use fm_core::models::{EpisodeItem, SourceInfo, VideoDetail, VideoItem};
 use engine::{Invocation, SourceRuntime};
 use host::ParkHost;
 use serde::Serialize;
@@ -116,10 +116,15 @@ fn start_engine(plugin: &'static PluginDef) -> Result<(EngineHandle, Value), Str
         .spawn(move || {
             // 引擎与 polyfills 只在这里初始化一次
             let opened = (|| -> Result<(SourceRuntime, Value), String> {
-                let host: Rc<dyn engine::Capabilities> = Rc::new(
+                let host_impl = Rc::new(
                     ParkHost::new(&key).map_err(|e| format!("宿主初始化失败: {e}"))?,
                 );
-                let state = json!({ "data": {}, "settings": {} });
+                // 恢复上次持久化的插件状态；结构不合法时回退到空状态
+                let state = host_impl
+                    .persisted_state()
+                    .filter(|v| v.get("data").is_some() && v.get("settings").is_some())
+                    .unwrap_or_else(|| json!({ "data": {}, "settings": {} }));
+                let host: Rc<dyn engine::Capabilities> = host_impl;
                 let runtime = SourceRuntime::open(
                     &key,
                     script,
@@ -330,14 +335,14 @@ pub struct ParkSourceInfo {
 /// 是否检测到代理。前端据此决定是否显示「AI 短剧」入口。
 #[tauri::command]
 pub fn park_proxy_available() -> bool {
-    crate::proxy_is_enabled()
+    fm_core::net::proxy_is_enabled()
 }
 
 /// 列出已接入的 Park 源，并并行预热各自引擎。
 /// 未检测到代理时返回空列表 —— 默认关闭入口。
 #[tauri::command]
 pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
-    if !crate::proxy_is_enabled() {
+    if !fm_core::net::proxy_is_enabled() {
         return Vec::new();
     }
     let tasks: Vec<_> = PLUGINS

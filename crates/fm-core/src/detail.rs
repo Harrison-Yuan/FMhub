@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::models::{
-    AppleCmsResponse, SourceDef, SourceGroup, VideoDetail,
+    AppleCmsResponse, SourceDef, SourceGroup, SourceInfo, VideoDetail, VideoItem,
 };
 use crate::parser::{
     normalize_title, parse_episodes, parse_source_groups, resolve_poster, urlencode,
@@ -15,7 +15,6 @@ use crate::source_handlers;
 use crate::sources::collect_priority;
 
 /// 获取视频详情（含跨源剧集聚合）
-#[tauri::command]
 pub async fn get_video_detail(
     source_name: String,
     api_url: String,
@@ -29,6 +28,25 @@ pub async fn get_video_detail(
     // 1. 主源详情（必须成功）
     let mut detail = fetch_single_detail(&source_name, base, &video_id, &api_url).await?;
     let title = detail.title.clone();
+
+    // 详情顺手刷新本地片库（封面/简介/年份等字段比搜索结果更全）
+    crate::storage::catalog_upsert(&[VideoItem {
+        id: detail.id.clone(),
+        title: detail.title.clone(),
+        poster: detail.poster.clone(),
+        remark: String::new(),
+        description: detail.description.clone(),
+        source: SourceInfo {
+            name: source_name.clone(),
+            api_url: api_url.clone(),
+        },
+        episodes: Vec::new(),
+        source_groups: Vec::new(),
+        hits: 0,
+        score: 0.0,
+        year: String::new(),
+        area: String::new(),
+    }]);
 
     // 2. 跨源聚合：内置源优先，TVBox 源次之
     let all_sources = crate::sources::collect_sources().await;

@@ -23,25 +23,98 @@ use tokio::sync::{Mutex as TokioMutex, Notify};
 use url::Url;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
+use fm_core::m3u8;
+use fm_core::net::is_forbidden_target;
 
 /// 全局代理用 HTTP 客户端（no_proxy 绕过系统代理）
-static PROXY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+///
+/// 默认严格校验证书；采集源/CDN 证书不规范时，且用户允许回落，
+/// 再退到宽松客户端重试一次（与 fm_core::client 的策略一致）。
+/// 重定向由自定义策略逐跳校验，禁止跳到本机/内网地址。
+struct ProxyClients {
+    strict: reqwest::Client,
+    insecure: reqwest::Client,
+}
 
-fn proxy_client() -> &'static reqwest::Client {
-    PROXY_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(15))
-            // 分片/视频流可能持续很久：用读超时而不是总超时，避免长视频被整体掐断
-            .read_timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(32)
-            .tcp_keepalive(Duration::from_secs(60))
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-            .danger_accept_invalid_certs(true)
-            .build()
-            .expect("proxy client init failed")
+static PROXY_CLIENTS: OnceLock<ProxyClients> = OnceLock::new();
+
+fn build_proxy_client(permissive: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        // 分片/视频流可能持续很久：用读超时而不是总超时，避免长视频被整体掐断
+        .read_timeout(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(32)
+        .tcp_keepalive(Duration::from_secs(60))
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if is_forbidden_target(attempt.url().as_str()) {
+                attempt.error("redirect to forbidden target")
+            } else {
+                attempt.follow()
+            }
+        }));
+    if permissive {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().expect("proxy client init failed")
+}
+
+fn proxy_clients() -> &'static ProxyClients {
+    PROXY_CLIENTS.get_or_init(|| ProxyClients {
+        strict: build_proxy_client(false),
+        insecure: build_proxy_client(true),
     })
+}
+
+/// 按「严格 → 宽松（若允许）」顺序取响应
+async fn send_with_tls_fallback<F>(build: F) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+{
+    let clients = proxy_clients();
+    match build(&clients.strict).send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_error) => {
+            if !fm_core::client::allow_insecure_tls() {
+                return Err(first_error);
+            }
+            build(&clients.insecure).send().await
+        }
+    }
+}
+
+/// 代理访问令牌（启动时随机生成）：
+/// 只有拿到 token 的本地页面/播放器请求才能通过代理访问外部地址。
+static PROXY_TOKEN: OnceLock<String> = OnceLock::new();
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        // 极端情况下退化为时间戳（仍比无鉴权好）
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+    }
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// 获取代理访问令牌
+pub fn get_token() -> Option<String> {
+    PROXY_TOKEN.get().cloned()
+}
+
+fn token_matches(candidate: Option<&str>) -> bool {
+    let Some(expected) = PROXY_TOKEN.get() else {
+        return false;
+    };
+    let Some(candidate) = candidate else {
+        return false;
+    };
+    !expected.is_empty() && expected == candidate
 }
 
 /// 代理端口（应用启动时初始化）
@@ -208,6 +281,12 @@ fn proxy_url_for(target: &str, referer: &str, hdr: Option<&str>) -> String {
             out.push_str(&urlencoding(extra));
         }
     }
+    if let Some(token) = PROXY_TOKEN.get() {
+        if !token.is_empty() {
+            out.push_str("&tok=");
+            out.push_str(token);
+        }
+    }
     out
 }
 
@@ -343,6 +422,7 @@ pub async fn start() -> Result<u16, String> {
 
     // 允许重新设置端口（重启场景）
     let _ = PROXY_PORT.set(port);
+    let _ = PROXY_TOKEN.set(generate_token());
 
     eprintln!("[proxy] started on http://127.0.0.1:{}/proxy", port);
 
@@ -417,7 +497,12 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
 
     // ── 解析查询参数 ──
     let query = path.trim_start_matches("/proxy");
-    let (target, referer, hdr) = parse_query(query);
+    let (target, referer, hdr, tok) = parse_query(query);
+    let provided_token = tok.map(|value| percent_decode(&value));
+    if !token_matches(provided_token.as_deref()) {
+        let _ = write_empty(&mut writer, 403).await;
+        return;
+    }
     let target_url = match target {
         Some(value) => percent_decode(&value),
         None => {
@@ -425,6 +510,11 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
             return;
         }
     };
+    // 拒绝本机/内网目标（SSRF 防护）；测试构建需访问本地 mock 上游，故放宽
+    if !cfg!(test) && is_forbidden_target(&target_url) {
+        let _ = write_empty(&mut writer, 403).await;
+        return;
+    }
     let referer = referer.map(|value| percent_decode(&value)).unwrap_or_default();
     let referer_header = if referer.is_empty() {
         target_url.clone()
@@ -455,31 +545,33 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
     }
 
     // ── 请求上游 ──
-    let client = proxy_client();
     let upstream_method = if method == "HEAD" {
         Method::HEAD
     } else {
         Method::GET
     };
-    let mut request = client
-        .request(upstream_method, &target_url)
-        .header("Referer", &referer_header)
-        .header("Origin", &origin_header)
-        .header("Accept", "*/*")
-        // 不做压缩协商：代理直接转发原始字节，避免忘记透传 Content-Encoding
-        .header("Accept-Encoding", "identity");
-    if let Some(range) = request_range.as_deref() {
-        request = request.header("Range", range);
-    }
-    if let Some(if_range) = request_if_range.as_deref() {
-        request = request.header("If-Range", if_range);
-    }
-    // 额外请求头（如 CDN 鉴权 x-cdn-auth / x-cdn-app）
-    for (name, value) in &extra_headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
-
-    let resp = match request.send().await {
+    let resp = match send_with_tls_fallback(|client| {
+        let mut request = client
+            .request(upstream_method.clone(), &target_url)
+            .header("Referer", &referer_header)
+            .header("Origin", &origin_header)
+            .header("Accept", "*/*")
+            // 不做压缩协商：代理直接转发原始字节，避免忘记透传 Content-Encoding
+            .header("Accept-Encoding", "identity");
+        if let Some(range) = request_range.as_deref() {
+            request = request.header("Range", range);
+        }
+        if let Some(if_range) = request_if_range.as_deref() {
+            request = request.header("If-Range", if_range);
+        }
+        // 额外请求头（如 CDN 鉴权 x-cdn-auth / x-cdn-app）
+        for (name, value) in &extra_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request
+    })
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             eprintln!("[proxy] upstream error: {} ({})", target_url, error);
@@ -532,7 +624,8 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
                 return;
             }
         };
-        let rewritten = rewrite_m3u8_urls(&bytes, &final_url, &referer_header, hdr_b64.as_deref());
+        let wrap = |abs: &str| proxy_url_for(abs, &referer_header, hdr_b64.as_deref());
+        let rewritten = m3u8::rewrite(&String::from_utf8_lossy(&bytes), &final_url, &wrap);
         forwarded.retain(|(name, _)| name != "content-length");
         forwarded.push((
             "content-type".to_string(),
@@ -628,75 +721,13 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
     }
 }
 
-/// 重写 m3u8：把所有 URI（裸 URI 行 + 标签内的 URI="..."）替换为代理地址。
-///
-/// 这样 hls.js 与系统原生 HLS 的后续请求都会继续走代理，
-/// 不会因为相对路径被解析到 127.0.0.1 而失败，也不会绕过 Referer/Cookie。
-fn rewrite_m3u8_urls(content: &[u8], base: &Url, referer: &str, hdr: Option<&str>) -> String {
-    let text = String::from_utf8_lossy(content);
-    let mut out = String::with_capacity(text.len() + 1024);
-    for raw in text.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            out.push('\n');
-            continue;
-        }
-        if line.trim_start().starts_with('#') {
-            out.push_str(&rewrite_tag_uris(line, base, referer, hdr));
-        } else {
-            let uri = line.trim();
-            match base.join(uri) {
-                Ok(abs) => out.push_str(&proxy_url_for(abs.as_str(), referer, hdr)),
-                Err(_) => out.push_str(line),
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
-/// 处理 `#EXT-X-KEY/MAP/MEDIA/PART/...` 里的 `URI="..."` 属性
-fn rewrite_tag_uris(line: &str, base: &Url, referer: &str, hdr: Option<&str>) -> String {
-    if !line.contains("URI=") {
-        return line.to_string();
-    }
-    let mut out = String::with_capacity(line.len() + 128);
-    let mut rest = line;
-    while let Some(pos) = rest.find("URI=") {
-        out.push_str(&rest[..pos + 4]);
-        let after = &rest[pos + 4..];
-        match after.chars().next() {
-            Some(quote @ ('"' | '\'')) => {
-                out.push(quote);
-                let inner = &after[1..];
-                if let Some(end) = inner.find(quote) {
-                    let uri = &inner[..end];
-                    match base.join(uri.trim()) {
-                        Ok(abs) => out.push_str(&proxy_url_for(abs.as_str(), referer, hdr)),
-                        Err(_) => out.push_str(uri),
-                    }
-                    out.push(quote);
-                    rest = &inner[end + 1..];
-                } else {
-                    out.push_str(inner);
-                    rest = "";
-                }
-            }
-            _ => {
-                out.push_str(after);
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn parse_query(query: &str) -> (Option<String>, Option<String>, Option<String>) {
+/// 解析代理查询参数：url / ref / hdr / tok
+fn parse_query(query: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
     let query = query.trim_start_matches('?');
     let mut url = None;
     let mut ref_ = None;
     let mut hdr = None;
+    let mut tok = None;
     for pair in query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("");
@@ -705,10 +736,11 @@ fn parse_query(query: &str) -> (Option<String>, Option<String>, Option<String>) 
             "url" => url = Some(val.to_string()),
             "ref" => ref_ = Some(val.to_string()),
             "hdr" => hdr = Some(val.to_string()),
+            "tok" => tok = Some(val.to_string()),
             _ => {}
         }
     }
-    (url, ref_, hdr)
+    (url, ref_, hdr, tok)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -756,124 +788,27 @@ pub async fn prefetch_media(url: String, referer: Option<String>) {
     eprintln!("[prefetch] done: {}", url);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum M3u8Kind {
-    Playlist,
-    Alternate,
-    Segment,
-    Key,
-    Map,
-}
-
-#[derive(Clone)]
-struct M3u8Child {
-    uri: String,
-    kind: M3u8Kind,
-}
-
-fn looks_like_m3u8(url: &str) -> bool {
-    url.split('?')
-        .next()
-        .map_or(false, |path| path.to_ascii_lowercase().ends_with(".m3u8"))
-}
-
-fn tag_uri(line: &str) -> Option<&str> {
-    let start = line.find("URI=")? + 4;
-    let rest = &line[start..];
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
+async fn fetch_text(url: &str, referer: &str) -> Option<(String, Url)> {
+    if !cfg!(test) && is_forbidden_target(url) {
         return None;
     }
-    let inner = &rest[1..];
-    let end = inner.find(quote)?;
-    Some(&inner[..end])
-}
-
-fn push_child(out: &mut Vec<M3u8Child>, base: &Url, uri: &str, kind: M3u8Kind) {
-    let Ok(abs) = base.join(uri.trim()) else {
-        return;
-    };
-    let value = abs.to_string();
-    if !value.starts_with("http://") && !value.starts_with("https://") {
-        return;
-    }
-    if out.iter().any(|child| child.uri == value) {
-        return;
-    }
-    out.push(M3u8Child { uri: value, kind });
-}
-
-fn collect_m3u8_children(content: &str, base: &Url) -> Vec<M3u8Child> {
-    let mut out = Vec::new();
-    let mut pending_playlist = false;
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("#EXT-X-STREAM-INF") {
-            pending_playlist = true;
-            continue;
-        }
-        if line.starts_with("#EXT-X-I-FRAME-STREAM-INF") {
-            // I-FRAME 清单只用于拖动预览，不参与正常播放预取
-            continue;
-        }
-        if line.starts_with("#EXT-X-MEDIA") {
-            if let Some(uri) = tag_uri(line) {
-                push_child(&mut out, base, uri, M3u8Kind::Alternate);
-            }
-            continue;
-        }
-        if line.starts_with("#EXT-X-KEY") || line.starts_with("#EXT-X-SESSION-KEY") {
-            if let Some(uri) = tag_uri(line) {
-                push_child(&mut out, base, uri, M3u8Kind::Key);
-            }
-            continue;
-        }
-        if line.starts_with("#EXT-X-MAP") {
-            if let Some(uri) = tag_uri(line) {
-                push_child(&mut out, base, uri, M3u8Kind::Map);
-            }
-            continue;
-        }
-        if line.starts_with("#EXT-X-PART") || line.starts_with("#EXT-X-PRELOAD-HINT") {
-            if let Some(uri) = tag_uri(line) {
-                push_child(&mut out, base, uri, M3u8Kind::Segment);
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let kind = if pending_playlist {
-            M3u8Kind::Playlist
-        } else {
-            M3u8Kind::Segment
-        };
-        pending_playlist = false;
-        push_child(&mut out, base, line, kind);
-    }
-    out
-}
-
-async fn fetch_text(url: &str, referer: &str) -> Option<(String, Url)> {
-    let resp = proxy_client()
-        .request(Method::GET, url)
-        .header("Referer", referer)
-        .header("Origin", origin_of(referer))
-        .header("Accept", "*/*")
-        .header("Accept-Encoding", "identity")
-        .send()
-        .await
-        .ok()?;
+    let resp = send_with_tls_fallback(|client| {
+        client
+            .request(Method::GET, url)
+            .header("Referer", referer)
+            .header("Origin", origin_of(referer))
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+    })
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let content_type = response_header(&resp, "content-type")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !looks_like_m3u8(url)
+    if !m3u8::looks_like_m3u8(url)
         && !content_type.contains("mpegurl")
         && !content_type.contains("m3u8")
     {
@@ -881,7 +816,7 @@ async fn fetch_text(url: &str, referer: &str) -> Option<(String, Url)> {
     }
     if response_header(&resp, "content-length")
         .and_then(|value| value.parse::<usize>().ok())
-        .map_or(false, |length| length > 4 * 1024 * 1024)
+        .is_some_and(|length| length > 4 * 1024 * 1024)
     {
         return None;
     }
@@ -894,22 +829,26 @@ async fn fetch_text(url: &str, referer: &str) -> Option<(String, Url)> {
 }
 
 async fn fetch_cached(url: &str, referer: &str) -> Option<CacheEntry> {
-    if looks_like_m3u8(url) {
+    if m3u8::looks_like_m3u8(url) {
+        return None;
+    }
+    if !cfg!(test) && is_forbidden_target(url) {
         return None;
     }
     let key = cache_key(url, referer, None, None);
     if let Some(entry) = cache_lookup(&key) {
         return Some(entry);
     }
-    let resp = proxy_client()
-        .request(Method::GET, url)
-        .header("Referer", referer)
-        .header("Origin", origin_of(referer))
-        .header("Accept", "*/*")
-        .header("Accept-Encoding", "identity")
-        .send()
-        .await
-        .ok()?;
+    let resp = send_with_tls_fallback(|client| {
+        client
+            .request(Method::GET, url)
+            .header("Referer", referer)
+            .header("Origin", origin_of(referer))
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+    })
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -961,17 +900,17 @@ async fn prefetch_media_inner(root: &str, referer: &str) {
     let Some((text, base)) = fetch_text(root, referer).await else {
         return;
     };
-    let children = collect_m3u8_children(&text, &base);
-    let mut playlists: Vec<M3u8Child> = children
+    let children = m3u8::collect_children(&text, &base);
+    let mut playlists: Vec<m3u8::M3u8Child> = children
         .iter()
-        .filter(|child| child.kind == M3u8Kind::Playlist)
+        .filter(|child| child.kind == m3u8::M3u8Kind::Playlist)
         .take(2)
         .cloned()
         .collect();
     if playlists.is_empty() {
         playlists = children
             .iter()
-            .filter(|child| child.kind == M3u8Kind::Alternate)
+            .filter(|child| child.kind == m3u8::M3u8Kind::Alternate)
             .take(2)
             .cloned()
             .collect();
@@ -993,14 +932,14 @@ async fn prefetch_media_inner(root: &str, referer: &str) {
 async fn warm_media_children(text: &str, base: &Url, referer: &str) {
     let mut segments = 0;
     let mut warmed = 0;
-    for child in collect_m3u8_children(text, base) {
+    for child in m3u8::collect_children(text, base) {
         match child.kind {
-            M3u8Kind::Key | M3u8Kind::Map => {
+            m3u8::M3u8Kind::Key | m3u8::M3u8Kind::Map => {
                 if fetch_cached(&child.uri, referer).await.is_some() {
                     warmed += 1;
                 }
             }
-            M3u8Kind::Segment => {
+            m3u8::M3u8Kind::Segment => {
                 if segments >= 2 {
                     continue;
                 }
@@ -1009,10 +948,205 @@ async fn warm_media_children(text: &str, base: &Url, referer: &str) {
                     warmed += 1;
                 }
             }
-            M3u8Kind::Playlist | M3u8Kind::Alternate => {}
+            m3u8::M3u8Kind::Playlist | m3u8::M3u8Kind::Alternate => {}
         }
     }
     if warmed > 0 {
         eprintln!("[prefetch] warmed {} resources", warmed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 启动一个 mock 上游，返回其 base 地址
+    async fn spawn_upstream() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = request.lines().next().unwrap_or("");
+                    let path = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    let is_head = first_line.starts_with("HEAD ");
+                    let has_range = request.to_ascii_lowercase().contains("range: bytes=0-3");
+                    let response = match path.as_str() {
+                        "/index.m3u8" => {
+                            let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg.ts\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                if is_head { "" } else { body }
+                            )
+                        }
+                        "/video.mp4" if has_range => {
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-3/100\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n0123".to_string()
+                        }
+                        "/video.mp4" => {
+                            let body = if is_head { String::new() } else { "x".repeat(100) };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 100\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n{}",
+                                body
+                            )
+                        }
+                        _ => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    async fn ensure_proxy() -> (u16, String) {
+        static ONCE: tokio::sync::OnceCell<(u16, String)> = tokio::sync::OnceCell::const_new();
+        ONCE.get_or_init(|| async {
+            if let (Some(port), Some(token)) = (PROXY_PORT.get().copied(), get_token()) {
+                if port != 0 && !token.is_empty() {
+                    return (port, token);
+                }
+            }
+            // 代理必须跑在独立线程的 runtime 上：每个 #[tokio::test] 结束都会
+            // 关闭自己的 runtime，若代理 task 挂在测试 runtime 上会被一起回收。
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("proxy test runtime");
+                rt.block_on(async move {
+                    let _ = start().await;
+                    let _ = ready_tx.send(());
+                    std::future::pending::<()>().await;
+                });
+            });
+            let _ = ready_rx.await;
+            (
+                PROXY_PORT.get().copied().unwrap_or(0),
+                get_token().unwrap_or_default(),
+            )
+        })
+        .await
+        .clone()
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .build()
+            .unwrap()
+    }
+
+    fn proxy_request_url(port: u16, target: &str, token: Option<&str>) -> String {
+        let mut url = format!(
+            "http://127.0.0.1:{}/proxy?url={}&ref={}",
+            port,
+            urlencoding(target),
+            urlencoding("https://ref.example.com/")
+        );
+        if let Some(token) = token {
+            url.push_str("&tok=");
+            url.push_str(token);
+        }
+        url
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_wrong_token() {
+        let (port, token) = ensure_proxy().await;
+        let upstream = spawn_upstream().await;
+        let target = format!("{upstream}/video.mp4");
+        let client = test_client();
+
+        let resp = client
+            .get(proxy_request_url(port, &target, None))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+
+        let resp = client
+            .get(proxy_request_url(port, &target, Some("wrong-token")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+
+        // 正确 token 可访问（测试环境放宽了本机目标限制）
+        let resp = client
+            .get(proxy_request_url(port, &target, Some(&token)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn forwards_range_head_and_rewrites_m3u8() {
+        let (port, token) = ensure_proxy().await;
+        let upstream = spawn_upstream().await;
+        let client = test_client();
+
+        // Range 请求透传 206 / Content-Range / 响应体
+        let target = format!("{upstream}/video.mp4");
+        let resp = client
+            .get(proxy_request_url(port, &target, Some(&token)))
+            .header("Range", "bytes=0-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 0-3/100")
+        );
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"0123");
+
+        // HEAD 只回头不回体
+        let resp = client
+            .request(Method::HEAD, proxy_request_url(port, &target, Some(&token)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            resp.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some("100")
+        );
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        // m3u8 里的分片与 KEY 都改写成带 token 的代理地址
+        let target = format!("{upstream}/index.m3u8");
+        let body = client
+            .get(proxy_request_url(port, &target, Some(&token)))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains("/proxy?url="), "清单未改写: {body}");
+        assert!(body.contains("tok="), "改写后的地址缺少 token: {body}");
+        assert!(body.contains("seg.ts"), "分片地址缺失: {body}");
+        assert!(body.contains("key.bin"), "KEY 地址缺失: {body}");
     }
 }

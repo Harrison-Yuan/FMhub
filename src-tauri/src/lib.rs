@@ -1,33 +1,200 @@
 // ═══════════════════════════════════════════════════════════════════════════════
-// 模块声明 & 轻量命令入口
+// Tauri 命令层：参数转换、事件转发、存储初始化
+//
+// 业务逻辑全部在 fm-core（跨端可复用、可单测）；这里只做薄封装。
 // ═══════════════════════════════════════════════════════════════════════════════
 
-mod categories;
-mod client;
-mod danmaku_cache;
-mod detail;
-mod mapping;
-mod models;
 mod park;
-mod parser;
 mod proxy;
-mod search;
-mod source_handlers;
-mod sources;
 
-use client::DANMAKU_CLIENT;
-use models::DanmuItem;
-use parser::{extract_episode_num, urlencode};
-use sources::collect_sources;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use fm_core::models::{DanmuItem, SearchResult, VideoDetail, VideoItem};
+use fm_core::{categories, client, danmaku, detail, diagnostics, playback, search, sources, storage};
+use tauri::{Emitter, Manager};
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// 命令：视频代理端口
+// 搜索
 // ═══════════════════════════════════════════════════════════════════════════════
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn search_video(
+    app: tauri::AppHandle,
+    search_id: String,
+    keyword: String,
+    type_id: Option<i32>,
+    page: Option<i32>,
+    area: Option<String>,
+    year: Option<i32>,
+    category_name: Option<String>,
+    collect_all: Option<bool>,
+) -> Result<SearchResult, String> {
+    let sink: search::SearchSink = Arc::new(move |event| {
+        let _ = app.emit("search-update", &event);
+    });
+    search::search_video(
+        search_id,
+        keyword,
+        type_id,
+        page,
+        area,
+        year,
+        category_name,
+        collect_all,
+        sink,
+    )
+    .await
+}
+
+/// 取消进行中的搜索（旧会话会在下一轮搜索时自动取消，这里用于显式取消）
+#[tauri::command]
+fn cancel_search(search_id: Option<String>) {
+    search::cancel_search(search_id.as_deref());
+}
+
+#[derive(serde::Serialize)]
+pub struct LocalSearchPage {
+    pub items: Vec<VideoItem>,
+    pub total: usize,
+}
+
+/// 搜索本地片库（离线 / 弱网兜底）
+#[tauri::command]
+async fn search_local(
+    keyword: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> LocalSearchPage {
+    let (items, total) = storage::catalog_search(
+        keyword.as_deref(),
+        limit.unwrap_or(60) as usize,
+        offset.unwrap_or(0) as usize,
+    );
+    LocalSearchPage { items, total }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 详情与自动换源（播放决策在 fm-core::playback）
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+async fn get_video_detail(
+    source_name: String,
+    api_url: String,
+    video_id: String,
+) -> Result<VideoDetail, String> {
+    detail::get_video_detail(source_name, api_url, video_id).await
+}
+
+/// 解析候选源的详情（插件源走 park 命令，采集源走核心详情接口）
+async fn load_detail_for_item(item: &VideoItem) -> Result<VideoDetail, String> {
+    if item.source.api_url.starts_with("park://") {
+        let key = item.source.api_url.trim_start_matches("park://").to_string();
+        let prefix = format!("park:{key}:");
+        let remote_id = item
+            .id
+            .strip_prefix(&prefix)
+            .unwrap_or(item.id.as_str())
+            .to_string();
+        return park::park_detail(key, remote_id).await;
+    }
+    detail::get_video_detail(
+        item.source.name.clone(),
+        item.source.api_url.clone(),
+        item.id.clone(),
+    )
+    .await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackOutcome {
+    pub tried: Vec<String>,
+    pub active: Option<VideoItem>,
+    pub detail: Option<VideoDetail>,
+    /// 换源后与当前集对应的剧集标签（按标签 / 集数匹配）
+    pub resume_episode: Option<String>,
+}
+
+/// 按 core 的候选顺序依次尝试下一个来源，成功后返回详情与对应集数。
+/// 打开详情时的首选源探测与播放失败后的自动换源共用这一条路径。
+#[tauri::command]
+async fn playback_fallback(
+    candidates: Vec<VideoItem>,
+    tried: Vec<String>,
+    episode_label: String,
+    limit: Option<usize>,
+) -> FallbackOutcome {
+    let pool = playback::next_source_candidates(
+        &candidates,
+        &tried,
+        limit.unwrap_or(2),
+    );
+    let mut tried = tried;
+    for candidate in pool {
+        tried.push(playback::candidate_key(candidate));
+        match load_detail_for_item(candidate).await {
+            Ok(detail)
+                if !detail.episodes.is_empty() || !detail.source_groups.is_empty() =>
+            {
+                let resume_episode =
+                    playback::resolve_resume_label(&detail, &episode_label);
+                return FallbackOutcome {
+                    tried,
+                    active: Some(candidate.clone()),
+                    detail: Some(detail),
+                    resume_episode,
+                };
+            }
+            _ => continue,
+        }
+    }
+    FallbackOutcome {
+        tried,
+        active: None,
+        detail: None,
+        resume_episode: None,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 分类 / 弹幕 / 代理
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+async fn fetch_categories() -> Vec<categories::CatDisplayItem> {
+    let list = sources::collect_sources().await;
+    categories::build_mapping(&list).await
+}
+
+#[tauri::command]
+async fn fetch_subcategories(category_name: String) -> Vec<categories::SubCategoryItem> {
+    categories::get_subcategories(&category_name)
+}
+
+#[tauri::command]
+async fn fetch_danmaku(title: String, episode_label: String) -> Vec<DanmuItem> {
+    danmaku::get_danmaku(title, episode_label).await
+}
+
+#[derive(serde::Serialize)]
+struct ProxyModeInfo {
+    pub has_tun: bool,
+    pub has_http_proxy: bool,
+}
+
+#[tauri::command]
+fn check_proxy_mode() -> ProxyModeInfo {
+    ProxyModeInfo {
+        has_tun: fm_core::net::detect_tun_proxy(),
+        has_http_proxy: fm_core::net::has_env_proxy(),
+    }
+}
+
+#[tauri::command]
 async fn get_proxy_port() -> u16 {
-    // 代理在 setup 中异步启动，前端可能先于监听就绪发起查询；
-    // 这里短暂等待，避免播放器永久拿到 0 而绕过代理。
     for _ in 0..50 {
         if let Some(port) = proxy::get_proxy_port() {
             if port != 0 {
@@ -39,437 +206,195 @@ async fn get_proxy_port() -> u16 {
     0
 }
 
+#[derive(serde::Serialize)]
+struct ProxyInfo {
+    pub port: u16,
+    pub token: String,
+}
+
+/// 本地代理端口 + 访问令牌（代理只接受带正确 token 的请求）
+#[tauri::command]
+async fn get_proxy_info() -> ProxyInfo {
+    for _ in 0..50 {
+        if let (Some(port), Some(token)) = (proxy::get_proxy_port(), proxy::get_token()) {
+            if port != 0 && !token.is_empty() {
+                return ProxyInfo { port, token };
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    ProxyInfo {
+        port: 0,
+        token: String::new(),
+    }
+}
+
 /// 预取下一集：在后台拉取清单并预热代理分片缓存
 #[tauri::command]
 async fn prefetch_media(url: String, referer: Option<String>) {
     proxy::prefetch_media(url, referer).await;
 }
 
-/// 检测系统代理模式
-#[derive(serde::Serialize)]
-struct ProxyModeInfo {
-    /// true = 检测到虚拟网卡模式代理（如 Clash TUN/Surge/V2Ray TUN）
-    pub has_tun: bool,
-    /// true = 检测到 HTTP 环境变量代理
-    pub has_http_proxy: bool,
-}
-
-/// 检测是否存在虚拟网卡模式的代理（Clash TUN / Surge / V2Ray / WireGuard 等）
-fn detect_tun_proxy() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(output) = std::process::Command::new("ifconfig").output() else {
-            return false;
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // 检测有 IPv4 地址的 utun 接口（代理 TUN 激活的标志）
-        // 系统服务创建的 utun 通常只有 IPv6，代理才有 IPv4
-        let lines: Vec<&str> = stdout.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let line = lines[i];
-            if line.starts_with("utun") && line.contains(": flags=") {
-                i += 1;
-                while i < lines.len() {
-                    let next = lines[i];
-                    if !next.starts_with(' ') && !next.starts_with('\t') {
-                        break; // 下一个接口开始了
-                    }
-                    if next.trim_start().starts_with("inet ") {
-                        return true;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            i += 1;
-        }
-        false
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(output) = std::process::Command::new("ifconfig").output() else {
-            return false;
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout.lines().filter(|l| l.starts_with("tun")).count() > 0
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // ipconfig /all 会列出网卡描述，代理的虚拟网卡通常带有这些关键字
-        let Ok(output) = std::process::Command::new("ipconfig").arg("/all").output() else {
-            return false;
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
-        [
-            "tap-windows",
-            "wintun",
-            "wireguard",
-            "openvpn",
-            "clash",
-            "tun",
-        ]
-        .iter()
-        .any(|keyword| stdout.contains(keyword))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        false
-    }
-}
-
-#[tauri::command]
-fn check_proxy_mode() -> ProxyModeInfo {
-    let has_http_proxy = std::env::var("HTTP_PROXY")
-        .or_else(|_| std::env::var("HTTPS_PROXY"))
-        .or_else(|_| std::env::var("http_proxy"))
-        .or_else(|_| std::env::var("https_proxy"))
-        .ok()
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-
-    let has_tun = detect_tun_proxy();
-
-    ProxyModeInfo { has_tun, has_http_proxy }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
-// 代理可用性判定（供 Hentai-Park 源门控使用）
-//
-// AI 短剧站均需代理，故统一判断“用户是否开启了代理”。命中任一即视为开启：
-//   1. 环境变量 HTTP(S)_PROXY
-//   2. 虚拟网卡 TUN（Clash/Surge/V2Ray 的 TUN 模式）
-//   3. macOS 系统代理配置（Clash「系统代理」模式不回写环境变量，需读 scutil）
-// ═══════════════════════════════════════════════════════════════════════════════
-
-#[cfg(target_os = "macos")]
-fn scutil_proxy_output() -> Option<String> {
-    // App 可能以精简 PATH 启动，优先用绝对路径，避免找不到 scutil
-    for bin in ["/usr/sbin/scutil", "scutil"] {
-        if let Ok(output) = std::process::Command::new(bin).arg("--proxy").output() {
-            if output.status.success() {
-                return Some(String::from_utf8_lossy(&output.stdout).into_owned());
-            }
-        }
-    }
-    None
-}
-
-/// 解析系统代理配置：返回（是否启用代理, 可用于 reqwest 的代理地址）。
-///
-/// 仅 macOS 有系统级代理读取通道（`scutil --proxy`）；其它平台依赖环境变量，
-/// reqwest 会自动读取，故返回 (false, None)。
-#[cfg(target_os = "macos")]
-fn system_proxy_config() -> (bool, Option<String>) {
-    let Some(text) = scutil_proxy_output() else {
-        return (false, None);
-    };
-    let field = |key: &str| {
-        text.lines().find_map(|line| {
-            let line = line.trim();
-            if line.starts_with(key) {
-                line.split_once(':').map(|(_, v)| v.trim().to_string())
-            } else {
-                None
-            }
-        })
-    };
-    let on = |key: &str| field(key).as_deref() == Some("1");
-    let enabled = on("HTTPEnable") || on("HTTPSEnable") || on("SOCKSEnable");
-    // reqwest 仅接受 http 代理；优先 HTTPS，其次 HTTP（Clash 两者同时开启）
-    let url = if on("HTTPSEnable") {
-        match (field("HTTPSProxy"), field("HTTPSPort")) {
-            (Some(host), Some(port)) => Some(format!("http://{host}:{port}")),
-            _ => None,
-        }
-    } else if on("HTTPEnable") {
-        match (field("HTTPProxy"), field("HTTPPort")) {
-            (Some(host), Some(port)) => Some(format!("http://{host}:{port}")),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    (enabled, url)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn system_proxy_config() -> (bool, Option<String>) {
-    (false, None)
-}
-
-/// 是否检测到代理（环境变量 / TUN / macOS 系统代理）。
-pub(crate) fn proxy_is_enabled() -> bool {
-    let has_env = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
-        .iter()
-        .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false));
-    let has_tun = detect_tun_proxy();
-    let (has_system, url) = system_proxy_config();
-    let enabled = has_env || has_tun || has_system;
-    eprintln!(
-        "[proxy] env={has_env} tun={has_tun} system={has_system} url={url:?} => {enabled}"
-    );
-    enabled
-}
-
-/// 可供 reqwest 直接使用的系统代理地址（无则 None）。
-pub(crate) fn system_proxy_url() -> Option<String> {
-    system_proxy_config().1
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// 命令：分类列表
+// 本地存储（设置 / 进度 / 最近观看 / 收藏）
 // ═══════════════════════════════════════════════════════════════════════════════
 
 #[tauri::command]
-async fn fetch_categories() -> Vec<categories::CatDisplayItem> {
-    let sources = collect_sources().await;
-    categories::build_mapping(&sources).await
+fn settings_get_all() -> HashMap<String, String> {
+    storage::settings_all()
 }
 
-/// 获取指定一级分类的二级分类列表（按分类名查询，不请求网络）
 #[tauri::command]
-async fn fetch_subcategories(category_name: String) -> Vec<categories::SubCategoryItem> {
-    categories::get_subcategories(&category_name)
+fn setting_set(key: String, value: String) -> Result<(), String> {
+    storage::setting_set(&key, &value)?;
+    if key == "allow_insecure_tls" {
+        client::set_allow_insecure_tls(matches!(value.as_str(), "1" | "true" | "TRUE"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn progress_list() -> Vec<storage::ProgressRow> {
+    storage::progress_list()
+}
+
+#[tauri::command]
+fn progress_set(title: String, episode: String, seconds: f64) {
+    storage::progress_set(&title, &episode, seconds);
+}
+
+#[tauri::command]
+fn progress_clear(title: String, episode: String) {
+    storage::progress_clear(&title, &episode);
+}
+
+#[tauri::command]
+fn recent_list(limit: Option<u32>) -> Vec<storage::RecentRow> {
+    storage::recent_list(limit.unwrap_or(20) as usize)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn recent_record(
+    title: String,
+    poster: String,
+    id: String,
+    api_url: String,
+    source_name: String,
+    episode: String,
+) {
+    storage::recent_record(&title, &poster, &id, &api_url, &source_name, &episode);
+}
+
+#[tauri::command]
+fn recent_remove(api_url: String, id: String) {
+    storage::recent_remove(&api_url, &id);
+}
+
+#[tauri::command]
+fn favorites_list() -> Vec<storage::FavoriteRow> {
+    storage::favorites_list()
+}
+
+#[tauri::command]
+fn favorite_add(
+    title: String,
+    poster: String,
+    id: String,
+    api_url: String,
+    source_name: String,
+) {
+    storage::favorite_add(&title, &poster, &id, &api_url, &source_name);
+}
+
+#[tauri::command]
+fn favorite_remove(api_url: String, id: String) {
+    storage::favorite_remove(&api_url, &id);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// 命令：弹幕
-//
-// 策略：SQLite 缓存优先 → MISS 时从 Cloudflare Workers 远程拉取 → 写入缓存
+// 源配置（内置源 + 用户自定义源 + TVBox 配置）
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// 自部署的 Cloudflare Workers 弹幕 API 基地址（自定义域名 + Cloudflare CDN）
-const DANMAKU_WORKERS_BASE: &str = "https://danmu.cosvast.cn";
-
 #[tauri::command]
-async fn fetch_danmaku(title: String, episode_label: String) -> Result<Vec<DanmuItem>, String> {
-    // 1. 缓存优先
-    let cached = danmaku_cache::get_cached(&title, &episode_label).unwrap_or_default();
-    if !cached.is_empty() {
-        eprintln!("[danmaku] cache HIT: {} items for '{}'", cached.len(), title);
-        return Ok(cached);
-    }
-
-    eprintln!("[danmaku] cache MISS, spawning background fetch for '{}'", title);
-
-    // 2. 后台远程拉取（不阻塞播放器初始化）
-    let t = title.clone();
-    let el = episode_label.clone();
-    tokio::spawn(async move {
-        let danmu = fetch_danmaku_from_workers(&t, &el).await;
-        if let Ok(ref d) = danmu {
-            danmaku_cache::set_cache(&t, &el, d);
-        }
-        let count = danmu.as_ref().map(|d| d.len()).unwrap_or(0);
-        eprintln!("[danmaku] background fetch done: {} items for '{}'", count, t);
-    });
-
-    // 3. 立即返回空，播放器秒开
-    Ok(vec![])
+fn source_list() -> Vec<storage::SourceRow> {
+    storage::source_list()
 }
 
-/// 从自部署的 Cloudflare Workers 弹幕 API 获取弹幕
-///
-/// API 协议（huangxd-/danmu_api）：
-///   GET /api/v2/search/anime?keyword={title}       → 搜索动漫
-///   GET /api/v2/bangumi/{animeId}                   → 获取剧集列表
-///   GET /api/v2/comment/{episodeId}?withRelated=true → 获取弹幕
-///
-/// 注意：该 API 有速率限制（默认 3 次/分钟），且可能返回非 JSON 响应（限流 HTML）。
-///       所有错误/缺失弹幕均返回空列表而非 Err。
-///       总超时 8 秒，超过则返回空（避免阻塞播放器初始化）。
-async fn fetch_danmaku_from_workers(
-    title: &str,
-    episode_label: &str,
-) -> Result<Vec<DanmuItem>, String> {
-    use tokio::time::timeout;
+#[tauri::command]
+fn source_add(name: String, url: String) -> Result<storage::SourceRow, String> {
+    let row = storage::source_add(&name, &url)?;
+    sources::invalidate_cache();
+    categories::invalidate_cache();
+    Ok(row)
+}
 
-    /// 发起 GET 请求，返回 JSON Value（非 200 或非 JSON 时返回 None）
-    async fn try_get_json(
-        client: &reqwest::Client,
-        url: &str,
-        timeout_secs: u64,
-    ) -> Option<serde_json::Value> {
-        let resp = client
-            .get(url)
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .send()
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let text = resp.text().await.ok()?;
-        serde_json::from_str(&text).ok()
-    }
+#[tauri::command]
+fn source_remove(url: String) -> Result<(), String> {
+    storage::source_remove(&url)?;
+    sources::invalidate_cache();
+    categories::invalidate_cache();
+    Ok(())
+}
 
-    async fn inner(
-        title: &str,
-        episode_label: &str,
-    ) -> Result<Vec<DanmuItem>, String> {
-        let base = DANMAKU_WORKERS_BASE;
-        let label = "workers";
+#[tauri::command]
+fn source_set_enabled(url: String, enabled: bool) -> Result<(), String> {
+    storage::source_set_enabled(&url, enabled)?;
+    sources::invalidate_cache();
+    categories::invalidate_cache();
+    Ok(())
+}
 
-        // ── 1. 搜索动漫 ──
-        let encoded_title = urlencode(title);
-        let search_url = format!("{}/api/v2/search/anime?keyword={}", base, encoded_title);
-        let body = match try_get_json(&DANMAKU_CLIENT, &search_url, 15).await {
-            Some(b) => b,
-            None => {
-                eprintln!("[{}] search failed for '{}'", label, title);
-                return Ok(vec![]);
-            }
-        };
-        let animes = match body["animes"].as_array() {
-            Some(a) if !a.is_empty() => a,
-            _ => {
-                eprintln!("[{}] no animes for '{}'", label, title);
-                return Ok(vec![]);
-            }
-        };
-        let anime_id = match animes[0]["animeId"].as_i64() {
-            Some(id) => id,
-            None => {
-                eprintln!("[{}] missing animeId for '{}'", label, title);
-                return Ok(vec![]);
-            }
-        };
-        eprintln!("[{}] matched anime_id={} for '{}'", label, anime_id, title);
+#[tauri::command]
+fn tvbox_list() -> Vec<storage::TvboxRow> {
+    storage::tvbox_list()
+}
 
-        // 短暂间隔，缓解限流
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+#[tauri::command]
+fn tvbox_add(url: String) -> Result<storage::TvboxRow, String> {
+    let row = storage::tvbox_add(&url)?;
+    sources::invalidate_cache();
+    Ok(row)
+}
 
-        // ── 2. 获取剧集列表 ──
-        let bangumi_url = format!("{}/api/v2/bangumi/{}", base, anime_id);
-        let bg_body = match try_get_json(&DANMAKU_CLIENT, &bangumi_url, 10).await {
-            Some(b) => b,
-            None => {
-                eprintln!("[{}] bangumi failed for anime_id={}", label, anime_id);
-                return Ok(vec![]);
-            }
-        };
-        let episodes = match bg_body["bangumi"]["episodes"].as_array() {
-            Some(e) => e,
-            None => {
-                eprintln!("[{}] no episodes in bangumi for anime_id={}", label, anime_id);
-                return Ok(vec![]);
-            }
-        };
-        eprintln!(
-            "[{}] '{}' → {} episodes in bangumi",
-            label, title, episodes.len()
-        );
+#[tauri::command]
+fn tvbox_remove(url: String) -> Result<(), String> {
+    storage::tvbox_remove(&url)?;
+    sources::invalidate_cache();
+    Ok(())
+}
 
-        // 匹配剧集
-        let target_num = extract_episode_num(episode_label);
-        let matched = if let Some(num) = target_num {
-            episodes
-                .iter()
-                .find(|ep| {
-                    // episodeNumber 可能是字符串 "1" 或数字 1
-                    ep["episodeNumber"]
-                        .as_str()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .or_else(|| ep["episodeNumber"].as_i64())
-                        == Some(num as i64)
-                })
-                .or_else(|| episodes.first())
-        } else {
-            episodes.first()
-        };
-        let episode = match matched {
-            Some(e) => e,
-            None => {
-                eprintln!("[{}] no matching episode for '{}'", label, episode_label);
-                return Ok(vec![]);
-            }
-        };
-        let episode_id = match episode["episodeId"].as_i64() {
-            Some(id) => id,
-            None => {
-                eprintln!("[{}] missing episodeId", label);
-                return Ok(vec![]);
-            }
-        };
-        eprintln!(
-            "[{}] matched episode_id={} for ep='{}'",
-            label, episode_id, episode_label
-        );
+#[tauri::command]
+fn tvbox_set_enabled(url: String, enabled: bool) -> Result<(), String> {
+    storage::tvbox_set_enabled(&url, enabled)?;
+    sources::invalidate_cache();
+    Ok(())
+}
 
-        // 间隔，缓解限流
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+/// 源配置变更后重新收集（触发 TVBox 配置重新拉取）
+#[tauri::command]
+async fn sources_reload() -> usize {
+    sources::invalidate_cache();
+    categories::invalidate_cache();
+    sources::collect_sources().await.len()
+}
 
-        // ── 3. 获取弹幕 ──
-        let comment_url = format!(
-            "{}/api/v2/comment/{}?withRelated=true",
-            base, episode_id
-        );
-        let cmt_body = match try_get_json(&DANMAKU_CLIENT, &comment_url, 15).await {
-            Some(b) => b,
-            None => {
-                eprintln!(
-                    "[{}] comment failed for episode_id={} (rate-limited or no data)",
-                    label, episode_id
-                );
-                return Ok(vec![]);
-            }
-        };
-        let comments = match cmt_body["comments"].as_array() {
-            Some(c) => c,
-            None => {
-                eprintln!("[{}] no comments array", label);
-                return Ok(vec![]);
-            }
-        };
+// ═══════════════════════════════════════════════════════════════════════════════
+// 诊断日志
+// ═══════════════════════════════════════════════════════════════════════════════
 
-        let danmu: Vec<DanmuItem> = comments
-            .iter()
-            .filter_map(|c| {
-                let text = c["m"].as_str()?;
-                if text.trim().is_empty() {
-                    return None;
-                }
-                let p = c["p"].as_str()?;
-                let parts: Vec<&str> = p.split(',').collect();
-                if parts.len() < 4 {
-                    return None;
-                }
-                let time: f64 = parts[0].parse().ok()?;
-                // dandanplay mode → artplayer-plugin-danmuku mode 映射
-                //   1(滚动) → 0, 4(底部) → 2, 5(顶部) → 1
-                let mode = match parts.get(1).and_then(|s| s.parse::<i32>().ok()) {
-                    Some(4) => 2,
-                    Some(5) => 1,
-                    _ => 0, // 1(滚动)、6(逆向滚动)、未知 → 0(滚动)
-                };
-                let color_int: u32 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0xFFFFFF);
-                let color = format!("#{:06x}", color_int);
-                Some(DanmuItem {
-                    text: text.to_string(),
-                    mode,
-                    color,
-                    time,
-                })
-            })
-            .collect();
+#[tauri::command]
+fn diag_log(category: String, message: String) {
+    diagnostics::record(&category, &message);
+}
 
-        eprintln!(
-            "[{}] '{}' ep='{}' → anime={} episode={} danmu={}",
-            label, title, episode_label, anime_id, episode_id, danmu.len()
-        );
-        Ok(danmu)
-    }
-
-    // 总超时 8 秒，超过则返回空（避免阻塞播放器初始化）
-    match timeout(std::time::Duration::from_secs(8), inner(title, episode_label)).await {
-        Ok(Ok(d)) => Ok(d),
-        Ok(Err(_)) => Ok(vec![]),
-        Err(_) => {
-            eprintln!("[workers] timeout (8s) for '{}' ep='{}'", title, episode_label);
-            Ok(vec![])
-        }
-    }
+#[tauri::command]
+fn export_diagnostics(app: tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("获取数据目录失败: {e}"))?;
+    diagnostics::export(&dir, env!("CARGO_PKG_VERSION"))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -487,7 +412,19 @@ pub fn run() {
     }
 
     builder
-        .setup(|_app| {
+        .setup(|app| {
+            // 本地存储（SQLite）：设置 / 进度 / 最近观看 / 收藏 / 片库 / 源配置
+            let db_path = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|dir| dir.join("fm.db"));
+            if let Err(error) = storage::init(db_path.as_deref()) {
+                eprintln!("[storage] 初始化失败（{error}），回退到内存存储");
+                if let Err(fallback) = storage::init(None) {
+                    eprintln!("[storage] 内存存储也失败: {fallback}");
+                }
+            }
             // 健康状态从磁盘恢复：重启后直接跳过已知死源
             client::load_health_cache();
             // 启动本地视频代理（非阻塞）
@@ -510,14 +447,40 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            search::search_video,
-            detail::get_video_detail,
-            get_proxy_port,
-            prefetch_media,
-            check_proxy_mode,
+            search_video,
+            cancel_search,
+            search_local,
+            get_video_detail,
+            playback_fallback,
             fetch_categories,
             fetch_subcategories,
             fetch_danmaku,
+            check_proxy_mode,
+            get_proxy_port,
+            get_proxy_info,
+            prefetch_media,
+            settings_get_all,
+            setting_set,
+            progress_list,
+            progress_set,
+            progress_clear,
+            recent_list,
+            recent_record,
+            recent_remove,
+            favorites_list,
+            favorite_add,
+            favorite_remove,
+            source_list,
+            source_add,
+            source_remove,
+            source_set_enabled,
+            tvbox_list,
+            tvbox_add,
+            tvbox_remove,
+            tvbox_set_enabled,
+            sources_reload,
+            diag_log,
+            export_diagnostics,
             park::park_list_sources,
             park::park_proxy_available,
             park::park_search,

@@ -89,6 +89,14 @@ pub trait Capabilities: 'static {
         args: Value,
         invocation: &Invocation,
     ) -> Result<Value, Error>;
+
+    /// manifest 解析完成后回调，宿主据此建立目标域名白名单
+    fn configure(&self, _manifest: &Value) {}
+
+    /// 插件上次持久化的状态（作为初始化 state 注入）
+    fn persisted_state(&self) -> Option<Value> {
+        None
+    }
 }
 
 fn settle<'js>(
@@ -273,6 +281,8 @@ impl SourceRuntime {
         let context = Context::full(&runtime).map_err(|_| Error::Script)?;
         let owner = key.to_owned();
         let budget = active.clone();
+        // host 会被 dispatch 闭包拿走，留一个引用用于 manifest 解析后的域名配置
+        let host_for_config = host.clone();
         let result = context.with(|ctx| -> rquickjs::Result<_> {
             let global = ctx.globals();
             let dispatch = move |op: String, args: String| {
@@ -334,6 +344,7 @@ impl SourceRuntime {
         if manifest["domains"].as_array().is_some_and(Vec::is_empty) {
             manifest["domains"] = json!(declared_domains(&manifest));
         }
+        host_for_config.configure(&manifest);
         let key = manifest["key"]
             .as_str()
             .filter(|k| crate::park::source_key(k) && expected.is_none_or(|e| e == *k))

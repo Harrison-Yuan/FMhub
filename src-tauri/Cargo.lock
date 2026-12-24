@@ -237,17 +237,13 @@ version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
+ "fm-core",
  "futures",
  "getrandom 0.4.3",
- "hex",
- "quick-xml 0.36.2",
- "regex",
  "reqwest 0.12.28",
  "rquickjs",
- "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
@@ -1115,6 +1111,24 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+]
+
+[[package]]
+name = "fm-core"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "hex",
+ "quick-xml 0.36.2",
+ "regex",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

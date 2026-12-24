@@ -1,5 +1,10 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 // 搜索：并发查询 + 事件推送增量结果
+//
+// 会话隔离：每次搜索带 search_id，新一轮搜索会取消上一轮（令牌 + 旧会话
+// 事件丢弃），避免用户改词后旧源的慢结果混进新结果。
+// 并发控制：全局信号量限制同时在飞的源请求数，避免 12+ 源同时打满连接。
+// 本地索引：结果边返回边写入本地片库，供离线/弱网兜底搜索。
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::categories;
@@ -11,26 +16,91 @@ use crate::models::{
 use crate::parser::{parse_episodes, parse_source_groups, resolve_poster};
 use crate::source_handlers;
 use crate::sources::is_builtin_source;
+use crate::storage;
 
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
-use tauri::Emitter;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// 同时在飞的源请求上限
+const MAX_CONCURRENT_FETCHES: usize = 8;
 
 /// 搜索结果增量更新事件 payload
 #[derive(serde::Serialize, Clone)]
 pub struct SearchUpdateEvent {
+    pub search_id: String,
     pub items: Vec<VideoItem>,
     pub sources_responding: u32,
     pub elapsed_ms: u64,
+}
+
+/// 增量结果回调（由宿主层转发为 Tauri 事件 / 其他通道）
+pub type SearchSink = Arc<dyn Fn(SearchUpdateEvent) + Send + Sync>;
+
+// ─── 搜索会话 ────────────────────────────────────────────────────────────────
+
+struct ActiveSession {
+    id: String,
+    token: CancellationToken,
+}
+
+static SESSION: LazyLock<Mutex<Option<ActiveSession>>> = LazyLock::new(|| Mutex::new(None));
+
+/// 开启新会话并取消旧会话。
+/// 同一个 search_id 的并发请求共享同一会话（例如分类浏览一次聚合多个子分类），
+/// 不会互相取消。
+fn begin_session(search_id: &str) -> CancellationToken {
+    if let Ok(mut guard) = SESSION.lock() {
+        if let Some(current) = guard.as_ref() {
+            if current.id == search_id {
+                return current.token.clone();
+            }
+        }
+        if let Some(prev) = guard.take() {
+            prev.token.cancel();
+        }
+        let token = CancellationToken::new();
+        *guard = Some(ActiveSession {
+            id: search_id.to_string(),
+            token: token.clone(),
+        });
+        return token;
+    }
+    CancellationToken::new()
+}
+
+fn is_current_session(search_id: &str) -> bool {
+    SESSION
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|s| s.id == search_id))
+        .unwrap_or(false)
+}
+
+/// 取消搜索：传 search_id 只取消对应会话，传 None 取消当前会话
+pub fn cancel_search(search_id: Option<&str>) {
+    if let Ok(mut guard) = SESSION.lock() {
+        let matched = match (guard.as_ref(), search_id) {
+            (Some(session), Some(id)) => session.id == id,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if matched {
+            if let Some(session) = guard.take() {
+                session.token.cancel();
+            }
+        }
+    }
 }
 
 /// 搜索视频（主命令）
 ///
 /// Phase 1: 最快源有数据即返回（最多等 6s）
 /// Phase 2: 后台持续收集慢源结果，通过事件推送
-#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn search_video(
-    app_handle: tauri::AppHandle,
+    search_id: String,
     keyword: String,
     type_id: Option<i32>,
     page: Option<i32>,
@@ -38,14 +108,17 @@ pub async fn search_video(
     year: Option<i32>,
     category_name: Option<String>,
     collect_all: Option<bool>,
+    on_update: SearchSink,
 ) -> Result<SearchResult, String> {
-    let kw = keyword.trim();
+    let kw = keyword.trim().to_string();
     let start = Instant::now();
     // 分类浏览需要尽量收全各源；关键词搜索优先快出结果
     let collect_all = collect_all.unwrap_or(false);
+    let token = begin_session(&search_id);
 
     eprintln!(
-        "[search] ENTER: keyword='{}'(len={}), type_id={:?}, category={:?}, page={:?}",
+        "[search] ENTER: id='{}' keyword='{}'(len={}), type_id={:?}, category={:?}, page={:?}",
+        search_id,
         kw,
         kw.len(),
         type_id,
@@ -54,10 +127,16 @@ pub async fn search_video(
     );
 
     let all_sources = crate::sources::collect_sources().await;
-    let mut sources: Vec<&SourceDef> =
-        all_sources.iter().filter(|s| is_source_healthy(&s.url)).collect();
+    let mut sources: Vec<&SourceDef> = all_sources
+        .iter()
+        .filter(|s| is_source_healthy(&s.url))
+        .collect();
 
-    eprintln!("[search] sources: {} total, {} healthy", all_sources.len(), sources.len());
+    eprintln!(
+        "[search] sources: {} total, {} healthy",
+        all_sources.len(),
+        sources.len()
+    );
 
     // 分类筛选：优先使用前端传的分类名，再退回 type_id 反查
     let cat_name = category_name
@@ -108,7 +187,7 @@ pub async fn search_video(
                     .or_else(|| cat_name.as_ref().and_then(|n| categories::static_type_id_for_name(n)))
                     .or(type_id);
                 let params = mapping::SearchUrlParams {
-                    keyword: kw.to_string(),
+                    keyword: kw.clone(),
                     type_id: actual_tid,
                     page: pg,
                     area: area.clone(),
@@ -132,23 +211,38 @@ pub async fn search_video(
 
     // ── Channel: 所有源查询结果汇集于此 ──
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<VideoItem>)>();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
 
     for (name, api_base, search_url) in &search_urls {
         let tx = tx.clone();
         let name = name.clone();
         let api_base = api_base.clone();
         let search_url = search_url.clone();
-        let keyword = kw.to_string();
+        let keyword = kw.clone();
+        let token = token.clone();
+        let semaphore = semaphore.clone();
         tokio::spawn(async move {
+            if token.is_cancelled() {
+                return;
+            }
+            let Ok(_permit) = semaphore.acquire().await else {
+                return;
+            };
+            if token.is_cancelled() {
+                return;
+            }
             let mut result = fetch_source(&name, &search_url, &api_base, &keyword).await;
             // 兜底：个别源不支持 ac=detail 列表，退回 ac=list
             let need_fallback = match &result {
                 Ok(items) => items.is_empty(),
                 Err(_) => true,
             };
-            if need_fallback && search_url.contains("ac=detail") {
+            if need_fallback && search_url.contains("ac=detail") && !token.is_cancelled() {
                 let list_url = search_url.replace("ac=detail", "ac=list");
                 result = fetch_source(&name, &list_url, &api_base, &keyword).await;
+            }
+            if token.is_cancelled() {
+                return;
             }
             // 空结果也要回报，便于「收全所有源」模式及时结束
             let _ = tx.send((name, result.unwrap_or_default()));
@@ -165,6 +259,7 @@ pub async fn search_video(
 
     loop {
         tokio::select! {
+            _ = token.cancelled() => break,
             result = rx.recv() => {
                 match result {
                     Some((_, mut v)) => {
@@ -186,18 +281,23 @@ pub async fn search_video(
         }
     }
 
-    // 超时后把已到达的都收进来
-    loop {
-        match rx.try_recv() {
-            Ok((_, mut v)) => {
-                source_count += 1;
-                items.append(&mut v);
+    // 超时后把已到达的都收进来（已取消则丢弃残留结果）
+    if !token.is_cancelled() {
+        loop {
+            match rx.try_recv() {
+                Ok((_, mut v)) => {
+                    source_count += 1;
+                    items.append(&mut v);
+                }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
+    } else {
+        items.clear();
     }
 
-    sort_and_dedup(&mut items, kw);
+    sort_and_dedup(&mut items, &kw);
+    persist_catalog(&items);
 
     let initial_items = items.clone();
     let elapsed = start.elapsed().as_millis() as u64;
@@ -220,12 +320,17 @@ pub async fn search_video(
         elapsed
     );
 
+    if token.is_cancelled() {
+        return Ok(result);
+    }
+
     // ── Phase 2: 后台收集 + 事件推送 ──
     // 只推送「之前没发过」的条目（按 源+id 判断），前端按标题聚合展示
-    let app = app_handle.clone();
-    let kw_owned = kw.to_string();
+    let kw_owned = kw.clone();
     let tid = type_id;
     let pg2 = pg;
+    let sid = search_id.clone();
+    let token2 = token.clone();
     tokio::spawn(async move {
         let mut all_items = items;
         let mut count = source_count;
@@ -235,7 +340,14 @@ pub async fn search_video(
             .map(|i| format!("{}|{}", i.source.api_url, i.id))
             .collect();
 
-        while let Some((_, mut v)) = rx.recv().await {
+        loop {
+            let message = tokio::select! {
+                _ = token2.cancelled() => break,
+                msg = rx.recv() => msg,
+            };
+            let Some((_, mut v)) = message else {
+                break;
+            };
             count += 1;
             all_items.append(&mut v);
             sort_and_dedup(&mut all_items, &kw_owned);
@@ -248,28 +360,40 @@ pub async fn search_video(
                 }
             }
             if !fresh.is_empty() {
-                let _ = app.emit(
-                    "search-update",
-                    &SearchUpdateEvent {
+                persist_catalog(&fresh);
+                if is_current_session(&sid) && !token2.is_cancelled() {
+                    on_update(SearchUpdateEvent {
+                        search_id: sid.clone(),
                         items: fresh,
                         sources_responding: count,
                         elapsed_ms: start2.elapsed().as_millis() as u64,
-                    },
-                );
+                    });
+                }
             }
         }
 
-        eprintln!(
-            "[search] '{}'(t={:?},pg={}): 全部完成, {}个源, {}条",
-            kw_owned,
-            tid,
-            pg2,
-            count,
-            all_items.len()
-        );
+        if !token2.is_cancelled() {
+            eprintln!(
+                "[search] '{}'(t={:?},pg={}): 全部完成, {}个源, {}条",
+                kw_owned,
+                tid,
+                pg2,
+                count,
+                all_items.len()
+            );
+        }
     });
 
     Ok(result)
+}
+
+/// 异步批量写入本地片库（不阻塞搜索主链路）
+fn persist_catalog(items: &[VideoItem]) {
+    if items.is_empty() || !storage::is_ready() {
+        return;
+    }
+    let snapshot = items.to_vec();
+    tokio::task::spawn_blocking(move || storage::catalog_upsert(&snapshot));
 }
 
 /// 从单个源获取搜索结果
@@ -305,7 +429,7 @@ async fn fetch_source(
         if let Some(list) = ac.list {
             let mut out: Vec<VideoItem> = list
                 .into_iter()
-                .filter(|i| i.vod_name.as_deref().map_or(false, |n| !n.is_empty()))
+                .filter(|i| i.vod_name.as_deref().is_some_and(|n| !n.is_empty()))
                 .map(|i| {
                     let from = i.vod_play_from.unwrap_or_default();
                     let urls = i.vod_play_url.unwrap_or_default();
@@ -313,7 +437,11 @@ async fn fetch_source(
                     let source_groups = parse_source_groups(&from, &urls);
                     let poster = resolve_poster(&i.vod_pic.unwrap_or_default(), api_base);
                     if poster.is_empty() {
-                        eprintln!("[fetch] '{}' item '{}' has NO poster", name, i.vod_name.as_deref().unwrap_or("?"));
+                        eprintln!(
+                            "[fetch] '{}' item '{}' has NO poster",
+                            name,
+                            i.vod_name.as_deref().unwrap_or("?")
+                        );
                     }
                     VideoItem {
                         id: i.vod_id.unwrap_or_default(),
@@ -355,10 +483,12 @@ async fn fetch_source(
                 eprintln!("[fetch] '{}' → {} VideoItems", name, out.len());
                 return Ok(out);
             }
-            eprintln!("[fetch] '{}' JSON: list present but all items filtered out or empty", name);
+            eprintln!(
+                "[fetch] '{}' JSON: list present but all items filtered out or empty",
+                name
+            );
         }
-    } else {
-        let err = serde_json::from_str::<AppleCmsResponse>(&text).unwrap_err();
+    } else if let Err(err) = serde_json::from_str::<AppleCmsResponse>(&text) {
         eprintln!("[fetch] '{}' AppleCmsResponse parse error: {}", name, err);
         eprintln!("[fetch] trying XML...");
     }
@@ -371,7 +501,7 @@ async fn fetch_source(
                 };
                 let mut out: Vec<VideoItem> = xml
                     .into_iter()
-                    .filter(|v| v.name.as_deref().map_or(false, |n| !n.is_empty()))
+                    .filter(|v| v.name.as_deref().is_some_and(|n| !n.is_empty()))
                     .map(|v| VideoItem {
                         id: v.id.unwrap_or_default(),
                         title: v.name.unwrap_or_default(),
@@ -532,4 +662,71 @@ fn sort_and_dedup(items: &mut Vec<VideoItem>, keyword: &str) {
         }
         seen.insert(format!("{}|{}", item.source.api_url, item.id))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(source: &str, id: &str, title: &str, hits: i64) -> VideoItem {
+        VideoItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            poster: String::new(),
+            remark: String::new(),
+            description: String::new(),
+            source: SourceInfo {
+                name: source.to_string(),
+                api_url: format!("https://{source}.example.com/api"),
+            },
+            episodes: vec![],
+            source_groups: vec![],
+            hits,
+            score: 0.0,
+            year: String::new(),
+            area: String::new(),
+        }
+    }
+
+    #[test]
+    fn relevance_and_dedup_order() {
+        let mut items = vec![
+            item("A", "1", "星辰变第五季", 500),
+            item("B", "2", "星辰变", 10),
+            item("C", "3", "星辰", 999),
+            item("B", "2", "星辰变", 10), // 重复的 源+id
+            item("D", "4", "完全无关的片子", 9999),
+        ];
+        sort_and_dedup(&mut items, "星辰变");
+        assert_eq!(items.len(), 3, "无关与重复应被剔除: {items:?}");
+        assert_eq!(items[0].title, "星辰变");
+        assert_eq!(items[1].title, "星辰变第五季");
+        assert_eq!(items[2].title, "星辰");
+    }
+
+    #[test]
+    fn related_matches_title_or_query_contains_title() {
+        let kw = crate::parser::normalize_title("庆余年2");
+        assert!(is_related("庆余年2", &kw));
+        assert!(is_related("庆余年", &kw));
+        assert!(!is_related("狂飙", &kw));
+        assert!(is_related("任意", "")); // 无关键词时不过滤
+    }
+
+    #[test]
+    fn session_switch_cancels_previous() {
+        let first = begin_session("test-session-1");
+        let second = begin_session("test-session-2");
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        // 同一会话的并发请求共享 token，不会互相取消
+        let same = begin_session("test-session-2");
+        assert!(!second.is_cancelled());
+        assert!(!same.is_cancelled());
+        assert!(is_current_session("test-session-2"));
+        cancel_search(Some("test-session-2"));
+        assert!(second.is_cancelled());
+        assert!(same.is_cancelled());
+        assert!(!is_current_session("test-session-2"));
+    }
 }

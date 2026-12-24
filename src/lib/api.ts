@@ -21,7 +21,18 @@ function parseError(err: unknown): ApiError {
   return new ApiError(msg, "UNKNOWN");
 }
 
+// ─── 搜索会话 ────────────────────────────────────────────────────────────────
+
+let searchSeq = 0;
+
+/** 生成搜索会话 id：后端据此隔离增量事件、取消旧搜索 */
+export function nextSearchId(): string {
+  searchSeq += 1;
+  return `${Date.now().toString(36)}-${searchSeq}`;
+}
+
 export async function searchVideo(
+  searchId: string,
   keyword: string,
   typeId?: number,
   page?: number,
@@ -32,6 +43,7 @@ export async function searchVideo(
 ): Promise<SearchResult> {
   try {
     return await invoke<SearchResult>("search_video", {
+      searchId,
       keyword,
       typeId: typeId ?? null,
       page: page ?? null,
@@ -45,13 +57,47 @@ export async function searchVideo(
   }
 }
 
-/** 按分类名浏览：各源 type_id 不同，名称由后端翻译成每源真实 type_id */
+/** 取消指定搜索会话（不传则取消当前会话） */
+export async function cancelSearch(searchId?: string): Promise<void> {
+  try {
+    await invoke("cancel_search", { searchId: searchId ?? null });
+  } catch {
+    /* ignore */
+  }
+}
+
+export interface LocalSearchPage {
+  items: VideoItem[];
+  total: number;
+}
+
+/** 搜索本地片库（离线 / 弱网兜底） */
+export async function searchLocal(
+  keyword: string,
+  limit = 60,
+  offset = 0,
+): Promise<LocalSearchPage> {
+  try {
+    return await invoke<LocalSearchPage>("search_local", {
+      keyword: keyword || null,
+      limit,
+      offset,
+    });
+  } catch {
+    return { items: [], total: 0 };
+  }
+}
+
+/** 按分类名浏览：各源 type_id 不同，名称由后端翻译成每源真实 type_id。
+ *  同一批并发请求可传同一个 searchId，共享会话互不取消。 */
 export async function searchCategory(
   categoryName: string,
   page = 1,
   collectAll = true,
+  searchId?: string,
 ): Promise<SearchResult> {
   return searchVideo(
+    searchId ?? nextSearchId(),
     "",
     undefined,
     page,
@@ -78,6 +124,28 @@ export async function getVideoDetail(
   }
 }
 
+export interface FallbackOutcome {
+  tried: string[];
+  active: VideoItem | null;
+  detail: VideoDetail | null;
+  resumeEpisode: string | null;
+}
+
+/** 按 core 的候选顺序尝试下一个来源（自动换源 / 打开详情均走这里） */
+export async function playbackFallback(
+  candidates: VideoItem[],
+  tried: string[],
+  episodeLabel: string,
+  limit = 2,
+): Promise<FallbackOutcome> {
+  return invoke<FallbackOutcome>("playback_fallback", {
+    candidates,
+    tried,
+    episodeLabel,
+    limit,
+  });
+}
+
 export async function fetchCategories(): Promise<Category[]> {
   try {
     return await invoke<Category[]>("fetch_categories");
@@ -99,13 +167,52 @@ export async function fetchSubcategories(
   }
 }
 
+// ─── 本地视频代理 ────────────────────────────────────────────────────────────
+
+export interface ProxyInfo {
+  port: number;
+  token: string;
+}
+
+let proxyInfoPromise: Promise<ProxyInfo> | null = null;
+
+/** 获取代理端口与访问令牌（进程内只请求一次） */
+export function getProxyInfo(): Promise<ProxyInfo> {
+  if (!proxyInfoPromise) {
+    proxyInfoPromise = invoke<ProxyInfo>("get_proxy_info").catch(() => ({
+      port: 0,
+      token: "",
+    }));
+  }
+  return proxyInfoPromise;
+}
+
 /** 获取本地视频代理端口 */
 export async function getProxyPort(): Promise<number> {
-  try {
-    return await invoke<number>("get_proxy_port");
-  } catch {
-    return 0;
+  return (await getProxyInfo()).port;
+}
+
+/** 把任意 CDN 地址包装成本地代理地址（带访问令牌） */
+export function buildProxyUrl(
+  info: ProxyInfo,
+  target: string,
+  referer = "",
+  extraHeaders?: Record<string, string>,
+): string {
+  if (!info.port) return target;
+  let out = `http://127.0.0.1:${info.port}/proxy?url=${encodeURIComponent(
+    target,
+  )}&ref=${encodeURIComponent(referer)}`;
+  if (extraHeaders && Object.keys(extraHeaders).length > 0) {
+    try {
+      const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(extraHeaders))));
+      out += `&hdr=${encodeURIComponent(b64)}`;
+    } catch {
+      /* 忽略编码失败，退化为不带额外头 */
+    }
   }
+  if (info.token) out += `&tok=${encodeURIComponent(info.token)}`;
+  return out;
 }
 
 /** 预取下一集：后台拉取清单并预热代理分片缓存，失败不影响播放 */
@@ -134,6 +241,101 @@ export async function checkProxyMode(): Promise<ProxyModeInfo> {
     return await invoke<ProxyModeInfo>("check_proxy_mode");
   } catch {
     return { has_tun: false, has_http_proxy: false };
+  }
+}
+
+// ─── 源配置 ──────────────────────────────────────────────────────────────────
+
+export interface SourceRow {
+  name: string;
+  url: string;
+  kind: string;
+  builtin: boolean;
+  enabled: boolean;
+}
+
+export interface TvboxRow {
+  url: string;
+  builtin: boolean;
+  enabled: boolean;
+}
+
+export async function listSources(): Promise<SourceRow[]> {
+  try {
+    return await invoke<SourceRow[]>("source_list");
+  } catch {
+    return [];
+  }
+}
+
+export async function addSource(name: string, url: string): Promise<SourceRow> {
+  try {
+    return await invoke<SourceRow>("source_add", { name, url });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+export async function removeSource(url: string): Promise<void> {
+  try {
+    await invoke("source_remove", { url });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+export async function setSourceEnabled(
+  url: string,
+  enabled: boolean,
+): Promise<void> {
+  try {
+    await invoke("source_set_enabled", { url, enabled });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+export async function listTvboxConfigs(): Promise<TvboxRow[]> {
+  try {
+    return await invoke<TvboxRow[]>("tvbox_list");
+  } catch {
+    return [];
+  }
+}
+
+export async function addTvboxConfig(url: string): Promise<TvboxRow> {
+  try {
+    return await invoke<TvboxRow>("tvbox_add", { url });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+export async function removeTvboxConfig(url: string): Promise<void> {
+  try {
+    await invoke("tvbox_remove", { url });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+export async function setTvboxEnabled(
+  url: string,
+  enabled: boolean,
+): Promise<void> {
+  try {
+    await invoke("tvbox_set_enabled", { url, enabled });
+  } catch (e) {
+    throw parseError(e);
+  }
+}
+
+/** 重新收集启用的源（含重新拉取 TVBox 配置） */
+export async function reloadSources(): Promise<number> {
+  try {
+    return await invoke<number>("sources_reload");
+  } catch {
+    return 0;
   }
 }
 

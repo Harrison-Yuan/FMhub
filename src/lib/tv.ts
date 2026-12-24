@@ -7,8 +7,9 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { useEffect } from "react";
+import { getSetting, setSetting } from "./store";
 
-const STORAGE_KEY = "mediafree:tv";
+const SETTING_KEY = "tv_mode";
 const FOCUS_CLASS = "tv-focused";
 
 export function prefersTvMode(): boolean {
@@ -17,8 +18,8 @@ export function prefersTvMode(): boolean {
     if (new URLSearchParams(window.location.search).get("tv") === "1") {
       return true;
     }
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved !== null) return saved === "1";
+    const saved = getSetting(SETTING_KEY, "");
+    if (saved !== "") return saved === "1";
     // 电视盒子天然是 10-foot 场景，遥控器用户未必找得到侧栏开关，默认进 TV 模式
     return /Android/i.test(navigator.userAgent);
   } catch {
@@ -38,11 +39,7 @@ export function syncTvAttribute(on: boolean) {
 }
 
 export function setTvModePreference(on: boolean) {
-  try {
-    localStorage.setItem(STORAGE_KEY, on ? "1" : "0");
-  } catch {
-    // localStorage 不可用时忽略，仅本次生效
-  }
+  setSetting(SETTING_KEY, on ? "1" : "0");
 }
 
 type Direction = "left" | "right" | "up" | "down";

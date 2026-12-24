@@ -266,3 +266,38 @@ pub fn build_static_per_source(
 
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_api_url_replaces_managed_query_and_keeps_others() {
+        let url = build_api_url(
+            "https://a.example.com/api.php/provide/vod/?ac=list&token=abc",
+            &[
+                ("ac", "detail".to_string()),
+                ("ids", "1,2".to_string()),
+            ],
+        );
+        let parsed = Url::parse(&url).unwrap();
+        let pairs: HashMap<String, String> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs.get("ac").map(String::as_str), Some("detail"));
+        assert_eq!(pairs.get("ids").map(String::as_str), Some("1,2"));
+        assert_eq!(pairs.get("token").map(String::as_str), Some("abc"));
+        assert_eq!(pairs.len(), 3);
+    }
+
+    #[test]
+    fn category_alias_and_hierarchy() {
+        assert_eq!(resolve_display_name("连续剧"), "电视剧");
+        assert_eq!(resolve_display_name("电影片"), "电影");
+        assert_eq!(resolve_display_name("短剧"), "短剧");
+        assert_eq!(get_parent_type_id(1), None);
+        assert_eq!(get_parent_type_id(12), Some(2));
+        assert!(get_subcategories(1).iter().any(|(_, name)| *name == "喜剧片"));
+    }
+}

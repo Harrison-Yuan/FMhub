@@ -13,6 +13,8 @@ interface Props {
   /** TV 大屏模式开关 */
   tvMode?: boolean;
   onToggleTv?: () => void;
+  /** 打开源管理弹窗 */
+  onOpenSources?: () => void;
 }
 
 const CATEGORY_ICONS: Record<string, string> = {
@@ -57,6 +59,7 @@ export function SidebarMenu({
   onSelectPark,
   tvMode = false,
   onToggleTv,
+  onOpenSources,
 }: Props) {
   return (
     <aside className="sidebar-shell flex shrink-0 flex-col overflow-hidden">
@@ -104,6 +107,20 @@ export function SidebarMenu({
                 </button>
               );
             })}
+        </div>
+
+        <div className="sidebar-divider my-3.5 mx-2.5" />
+
+        <div className="sidebar-label mb-2 px-2.5">设置</div>
+        <div className="flex flex-col gap-0.5">
+          <button
+            onClick={onOpenSources}
+            className="nav-item"
+            title="管理采集源与 TVBox 配置"
+          >
+            <NavIcon d="M4 6h16M4 12h16M4 18h10m3 0l2 2 4-4" />
+            <span>源管理</span>
+          </button>
         </div>
 
         <div className="sidebar-divider my-3.5 mx-2.5" />

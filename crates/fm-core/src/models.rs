@@ -26,13 +26,13 @@ where D: Deserializer<'de> {
 // 前端 API 契约
 // ═══════════════════════════════════════════════════════════════════════════════
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SourceInfo {
     pub name: String,
     pub api_url: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VideoItem {
     pub id: String,
     pub title: String,
@@ -57,20 +57,20 @@ pub struct SearchResult {
     pub sources_responding: u32,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EpisodeItem {
     pub label: String,
     pub url: String,
 }
 
 /// 同一视频不同来源的剧集分组
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SourceGroup {
     pub source_name: String,
     pub episodes: Vec<EpisodeItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct VideoDetail {
     pub id: String,
     pub title: String,

@@ -42,6 +42,20 @@ fn init_cache() {
     CATEGORY_PER_SOURCE.get_or_init(|| Mutex::new(HashMap::new()));
 }
 
+/// 清空动态分类映射缓存（源配置变更后调用，下次 fetch_categories 重新构建）
+pub fn invalidate_cache() {
+    if let Some(cache) = CATEGORY_PER_SOURCE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+    if let Some(tree) = CATEGORY_TREE.get() {
+        if let Ok(mut guard) = tree.lock() {
+            guard.clear();
+        }
+    }
+}
+
 /// 判断 URL 是否匹配 source_url_prefix
 fn url_matches_prefix(source_url: &str, prefix: &str) -> bool {
     if prefix.is_empty() { return true; } // 空前缀通配所有
@@ -368,4 +382,18 @@ pub fn get_subcategories(parent_name: &str) -> Vec<SubCategoryItem> {
             type_name: name.to_string(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_type_ids_resolve_for_core_and_extended_categories() {
+        assert_eq!(static_type_id_for_name("电影"), Some(1));
+        assert_eq!(static_type_id_for_name("电视剧"), Some(2));
+        assert_eq!(static_type_id_for_name("国产剧"), Some(12));
+        assert_eq!(static_type_id_for_name("不存在的分类"), None);
+        assert_eq!(lookup_cat_name(1).as_deref(), Some("电影"));
+    }
 }

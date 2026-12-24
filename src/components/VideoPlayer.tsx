@@ -4,8 +4,15 @@ import type { Option } from "artplayer";
 import artplayerPluginDanmuku, { type Danmu } from "artplayer-plugin-danmuku";
 import Hls from "hls.js";
 import hlsWorkerPath from "hls.js/dist/hls.worker.js?url";
-import { getProxyPort } from "../lib/api";
+import {
+  buildProxyUrl,
+  checkProxyMode,
+  getProxyInfo,
+  type ProxyInfo,
+} from "../lib/api";
 import { claimTvFocus, isTvMode } from "../lib/tv";
+import { clearProgress, getProgress, setProgress } from "../lib/store";
+import { diag, exportDiagnostics, safeUrl } from "../lib/diag";
 
 interface Props {
   url: string;
@@ -46,62 +53,6 @@ function domain(url: string): string {
     return new URL(url).origin + "/";
   } catch {
     return "";
-  }
-}
-
-function toProxyUrl(
-  port: number,
-  url: string,
-  referer: string,
-  extraHeaders?: Record<string, string>,
-) {
-  if (!port) return url;
-  let out = `http://127.0.0.1:${port}/proxy?url=${encodeURIComponent(
-    url,
-  )}&ref=${encodeURIComponent(referer)}`;
-  if (extraHeaders && Object.keys(extraHeaders).length > 0) {
-    try {
-      const b64 = btoa(
-        unescape(encodeURIComponent(JSON.stringify(extraHeaders))),
-      );
-      out += `&hdr=${encodeURIComponent(b64)}`;
-    } catch {
-      /* 忽略编码失败，退化为不带额外头 */
-    }
-  }
-  return out;
-}
-
-function progressKey(title?: string, episode?: string) {
-  if (!title) return "";
-  return `mediafree:progress:${title}::${episode || ""}`;
-}
-
-function readProgress(key: string): number {
-  if (!key) return 0;
-  try {
-    const value = Number(localStorage.getItem(key));
-    return Number.isFinite(value) && value > 0 ? value : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function writeProgress(key: string, seconds: number) {
-  if (!key) return;
-  try {
-    localStorage.setItem(key, String(Math.floor(seconds)));
-  } catch {
-    /* ignore */
-  }
-}
-
-function clearProgress(key: string) {
-  if (!key) return;
-  try {
-    localStorage.removeItem(key);
-  } catch {
-    /* ignore */
   }
 }
 
@@ -161,16 +112,17 @@ export function VideoPlayer({
     setArtFocus(true);
   };
 
-  const [proxyPort, setProxyPort] = useState<number | null>(null);
+  const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
   const [tunWarning, setTunWarning] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [diagPath, setDiagPath] = useState("");
 
   const usingHlsRef = useRef(false);
   const nativeFallbackRef = useRef(false);
   const hlsFallbackRef = useRef(false);
   const currentSrcRef = useRef("");
-  const activeProgressKeyRef = useRef("");
+  const activeProgressTargetRef = useRef({ title: "", episode: "" });
   const resumeAtRef = useRef(0);
   const autoplayRef = useRef(true);
   const lastSaveRef = useRef(0);
@@ -183,6 +135,10 @@ export function VideoPlayer({
   const firstFrameRef = useRef(false);
   const errorFiredRef = useRef(false);
   const stallTimerRef = useRef(0);
+  // 播放中卡顿看门狗：连续多个采样点无数据且进度不前进视为卡死
+  const lastObservedRef = useRef({ time: 0, readyState: 0 });
+  const stallTicksRef = useRef(0);
+  const recoverTriedRef = useRef(false);
 
   // 窗口全屏状态（Tauri 窗口全屏，而非浏览器 Fullscreen API）
   const isFullscreenRef = useRef(false);
@@ -221,22 +177,22 @@ export function VideoPlayer({
     return () => window.removeEventListener("keydown", onKey, true);
   }, []);
 
-  // ── 代理端口 & TUN 检测 ──
+  // ── 代理端口/令牌 & TUN 检测 ──
   useEffect(() => {
     disposedRef.current = false;
     let alive = true;
-    getProxyPort()
-      .then((port) => {
-        if (alive) setProxyPort(port);
+    getProxyInfo()
+      .then((info) => {
+        if (alive) setProxyInfo(info);
       })
       .catch(() => {
-        if (alive) setProxyPort(0);
+        if (alive) setProxyInfo({ port: 0, token: "" });
       });
-    import("../lib/api").then(({ checkProxyMode }) =>
-      checkProxyMode().then((info) => {
+    checkProxyMode()
+      .then((info) => {
         if (alive && info.has_tun) setTunWarning(true);
-      }),
-    );
+      })
+      .catch(() => undefined);
     return () => {
       alive = false;
     };
@@ -247,15 +203,19 @@ export function VideoPlayer({
     const art = artRef.current;
     if (!art) return;
     const video = art.video as HTMLVideoElement;
-    const key = activeProgressKeyRef.current;
-    if (!key || !Number.isFinite(video.currentTime) || !Number.isFinite(video.duration)) {
+    const target = activeProgressTargetRef.current;
+    if (
+      !target.title ||
+      !Number.isFinite(video.currentTime) ||
+      !Number.isFinite(video.duration)
+    ) {
       return;
     }
     const now = Date.now();
     if (!force && now - lastSaveRef.current < 5000) return;
     lastSaveRef.current = now;
     if (video.currentTime > 5 && video.duration - video.currentTime > 10) {
-      writeProgress(key, video.currentTime);
+      setProgress(target.title, target.episode, video.currentTime);
     }
   }, []);
 
@@ -274,6 +234,7 @@ export function VideoPlayer({
     if (disposedRef.current || errorFiredRef.current) return;
     errorFiredRef.current = true;
     window.clearTimeout(stallTimerRef.current);
+    diag("player", `reportError: line/source fallback (url=${safeUrl(currentSrcRef.current)})`);
     setHasError(true);
     onErrorRef.current?.();
   }, []);
@@ -365,10 +326,12 @@ export function VideoPlayer({
       clearMetaHandler(video);
       resumeAtRef.current = resumeAt;
       autoplayRef.current = autoplay;
+      diag("player", `attach hls url=${safeUrl(src)} resume=${resumeAt}`);
 
       if (!Hls.isSupported()) {
         usingHlsRef.current = false;
         if (video.canPlayType("application/vnd.apple.mpegurl")) {
+          diag("player", "hls.js unsupported, use native HLS");
           playDirect(video, src, autoplay, resumeAt);
         } else {
           setHasError(true);
@@ -415,6 +378,12 @@ export function VideoPlayer({
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal || disposedRef.current) return;
         console.error("[hls.js] fatal:", data);
+        diag(
+          "hls",
+          `fatal type=${String(data.type)} details=${String(data.details)} url=${safeUrl(
+            data.url ?? src,
+          )}`,
+        );
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
         usingHlsRef.current = false;
@@ -425,11 +394,13 @@ export function VideoPlayer({
         if (nativeOk) {
           nativeFallbackRef.current = true;
           hlsFallbackRef.current = true;
+          diag("player", "ladder: hls.js -> native HLS");
+          const target = activeProgressTargetRef.current;
           playDirect(
             video,
             currentSrcRef.current,
             true,
-            readProgress(activeProgressKeyRef.current),
+            getProgress(target.title, target.episode),
           );
         } else {
           reportError();
@@ -535,11 +506,17 @@ export function VideoPlayer({
 
       // 出画即认定本线路可用，撤销首帧看门狗
       const markAlive = () => {
+        if (!firstFrameRef.current) {
+          const video = art.video as HTMLVideoElement;
+          diag("player", `first frame rendered t=${video.currentTime.toFixed(1)}`);
+        }
         firstFrameRef.current = true;
         window.clearTimeout(stallTimerRef.current);
       };
       art.on("video:playing", markAlive);
       art.on("video:canplay", markAlive);
+      art.on("video:waiting", () => diag("player", "video waiting (buffering)"));
+      art.on("video:stalled", () => diag("player", "video stalled event"));
 
       // ── 全屏：去掉依赖浏览器 Fullscreen API 的内置按钮，改用 Tauri 窗口全屏 ──
       const syncIcon = (fullscreen: boolean) => {
@@ -593,7 +570,9 @@ export function VideoPlayer({
       art.on("video:timeupdate", () => saveProgress());
       art.on("video:ended", () => {
         if (switchingRef.current) return;
-        clearProgress(activeProgressKeyRef.current);
+        const target = activeProgressTargetRef.current;
+        clearProgress(target.title, target.episode);
+        diag("player", `ended ep="${target.episode}"`);
         // 交给上层决定是否连播下一集
         onEndedRef.current?.();
       });
@@ -602,6 +581,12 @@ export function VideoPlayer({
       art.on("video:error", () => {
         if (disposedRef.current) return;
         const video = art.video as HTMLVideoElement;
+        diag(
+          "player",
+          `video error code=${video.error?.code ?? 0} message="${
+            video.error?.message ?? ""
+          }"`,
+        );
         if (
           !usingHlsRef.current &&
           !hlsFallbackRef.current &&
@@ -609,12 +594,14 @@ export function VideoPlayer({
           isM3u8(currentSrcRef.current)
         ) {
           hlsFallbackRef.current = true;
+          diag("player", "ladder: native HLS -> hls.js");
+          const target = activeProgressTargetRef.current;
           attachHls(
             video,
             currentSrcRef.current,
             art,
             true,
-            readProgress(activeProgressKeyRef.current),
+            getProgress(target.title, target.episode),
           );
           return;
         }
@@ -626,14 +613,20 @@ export function VideoPlayer({
 
   // ── 换源：只更新同一个播放器 ──
   useEffect(() => {
-    if (!url || proxyPort === null) return;
+    if (!url || proxyInfo === null) return;
     const ref = referer || domain(url);
     const isHls = isM3u8(url);
-    const src = toProxyUrl(proxyPort, url, ref, extraHeaders);
-    const key = progressKey(titleRef.current, epRef.current);
+    const src = buildProxyUrl(proxyInfo, url, ref, extraHeaders);
+    const target = { title: titleRef.current || "", episode: epRef.current || "" };
     const sameSource = appliedRef.current.url === url;
     const isRetry = appliedRef.current.retry !== retryCount;
-    const resumeAt = sameSource && !isRetry ? 0 : readProgress(key);
+    const resumeAt =
+      sameSource && !isRetry ? 0 : getProgress(target.title, target.episode);
+
+    diag(
+      "player",
+      `switch title="${target.title}" ep="${target.episode}" hls=${isHls} proxy=${proxyInfo.port} url=${safeUrl(url)}`,
+    );
 
     // 先把旧剧集进度写到旧 key，再切换 active key，避免串集
     saveProgress(true);
@@ -642,16 +635,20 @@ export function VideoPlayer({
     nativeFallbackRef.current = false;
     hlsFallbackRef.current = false;
     currentSrcRef.current = src;
-    activeProgressKeyRef.current = key;
+    activeProgressTargetRef.current = target;
     lastSaveRef.current = 0;
 
     // 新地址重新计时，并重新允许一次失败上报
     firstFrameRef.current = false;
     errorFiredRef.current = false;
+    stallTicksRef.current = 0;
+    recoverTriedRef.current = false;
+    lastObservedRef.current = { time: 0, readyState: 0 };
     window.clearTimeout(stallTimerRef.current);
     stallTimerRef.current = window.setTimeout(() => {
       if (disposedRef.current || firstFrameRef.current) return;
       console.warn("[player] 首帧超时，交给上层自动换线路/换源");
+      diag("watchdog", `first-frame timeout (${STALL_TIMEOUT_MS}ms)`);
       reportError();
     }, STALL_TIMEOUT_MS);
 
@@ -705,7 +702,7 @@ export function VideoPlayer({
       switchingRef.current = false;
     }, 1200);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, referer, playKey, proxyPort, retryCount, title, episodeLabel, extraHeaders]);
+  }, [url, referer, playKey, proxyInfo, retryCount, title, episodeLabel, extraHeaders]);
 
   // ── 窗口隐藏：停止拉流并暂停；恢复时续播 ──
   useEffect(() => {
@@ -726,6 +723,69 @@ export function VideoPlayer({
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [saveProgress]);
+
+  // ── 播放中看门狗：连续约 15 秒无数据且进度不前进 → 先尝试恢复，仍失败则换线路/换源 ──
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const art = artRef.current;
+      if (!art || disposedRef.current) return;
+      const video = art.video as HTMLVideoElement;
+      if (video.paused || video.ended || video.seeking) {
+        stallTicksRef.current = 0;
+        lastObservedRef.current = {
+          time: video.currentTime,
+          readyState: video.readyState,
+        };
+        return;
+      }
+      const last = lastObservedRef.current;
+      const progressed = Math.abs(video.currentTime - last.time) > 0.05;
+      const hasData = video.readyState >= 3;
+      lastObservedRef.current = {
+        time: video.currentTime,
+        readyState: video.readyState,
+      };
+      if (progressed || hasData) {
+        stallTicksRef.current = 0;
+        recoverTriedRef.current = false;
+        return;
+      }
+      stallTicksRef.current += 1;
+      if (stallTicksRef.current < 5) return;
+      stallTicksRef.current = 0;
+      if (!recoverTriedRef.current) {
+        recoverTriedRef.current = true;
+        diag(
+          "watchdog",
+          `stall detected t=${video.currentTime.toFixed(1)} readyState=${
+            video.readyState
+          }, try recover`,
+        );
+        try {
+          hlsRef.current?.startLoad();
+        } catch {
+          /* ignore */
+        }
+      } else {
+        diag(
+          "watchdog",
+          `stall persists t=${video.currentTime.toFixed(1)}, fallback`,
+        );
+        reportError();
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [reportError]);
+
+  const handleExportDiagnostics = async () => {
+    try {
+      const path = await exportDiagnostics();
+      setDiagPath(path);
+      diag("diag", `exported to ${path}`);
+    } catch (error) {
+      setDiagPath(error instanceof Error ? error.message : String(error));
+    }
+  };
 
   // ── 卸载清理 ──
   useEffect(() => {
@@ -889,6 +949,25 @@ export function VideoPlayer({
             </svg>
             重新播放
           </button>
+          <button
+            onClick={() => void handleExportDiagnostics()}
+            className="rounded-xl px-4 py-1.5 text-[12px] font-medium transition-all duration-200 active:scale-[0.96]"
+            style={{
+              border: "1px solid rgba(255,255,255,0.2)",
+              color: "rgba(255,255,255,0.7)",
+            }}
+            title="把播放器的降级/超时/错误记录导出成文件，方便排查"
+          >
+            导出诊断日志
+          </button>
+          {diagPath && (
+            <p
+              className="max-w-[80%] break-all text-center text-[11px]"
+              style={{ color: "rgba(255,255,255,0.45)" }}
+            >
+              {diagPath}
+            </p>
+          )}
         </div>
       )}
       <div ref={containerRef} className="relative h-full w-full bg-black" />

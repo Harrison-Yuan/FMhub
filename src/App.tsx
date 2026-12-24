@@ -2,10 +2,14 @@ import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   searchVideo,
+  searchLocal,
+  nextSearchId,
   getVideoDetail,
+  playbackFallback,
   parkDetail,
   parkVideos,
 } from "./lib/api";
+import { recordRecent } from "./lib/store";
 import { isParkSource, parkKey, parkRemoteId, parseParkEpisode } from "./lib/park";
 import { toast, ToastContainer } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -16,7 +20,6 @@ import {
   mergeSearchResults,
   groupByTitle,
   sortGroupsByQuery,
-  recordRecent,
   type TitleGroup,
 } from "./lib/utils";
 import {
@@ -62,6 +65,11 @@ function AppInner() {
     headers?: Record<string, string>;
   } | null>(null);
   const [videoResolving, setVideoResolving] = useState(false);
+  /** 离线兜底：网络无结果时展示本地片库，分页也改走本地 */
+  const [localOnly, setLocalOnly] = useState(false);
+  /** 当前搜索会话 id：过滤旧会话的增量推送 */
+  const activeSearchRef = useRef("");
+  const localTotalRef = useRef(0);
 
   // ── TV 模式：大屏布局 + 方向键焦点导航（遥控器按键与键盘一致）──
   const [tvMode, setTvMode] = useState(() => prefersTvMode());
@@ -102,38 +110,93 @@ function AppInner() {
     () => sortGroupsByQuery(groupByTitle(results), submitted),
     [results, submitted],
   );
+  /** 离线兜底展示的分组（不过滤分页，全部展示本地返回的条目） */
+  const localGroups = groups;
   const displayedGroups = useMemo(
-    () => groups.slice(0, displayCount),
-    [groups, displayCount],
+    () => (localOnly ? localGroups : groups.slice(0, displayCount)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [groups, displayCount, localOnly, results],
   );
-  const hasMore = displayCount < groups.length;
+  const hasMore = localOnly
+    ? results.length < localTotalRef.current
+    : displayCount < groups.length;
 
   // ── 关键词搜索（主入口） ──
   const doSearch = useCallback(async (q: string) => {
     const keyword = q.trim();
     if (!keyword) return;
+    const searchId = nextSearchId();
+    activeSearchRef.current = searchId;
+    localTotalRef.current = 0;
     setSearching(true);
     setSearched(true);
     setSubmitted(keyword);
     setDisplayCount(PAGE_SIZE);
+    setResults([]);
+    setLocalOnly(false);
+
+    // 1) 本地片库先出结果（毫秒级，离线也能搜）
+    let localPage: { items: VideoItem[]; total: number } = { items: [], total: 0 };
     try {
-      const r = await searchVideo(keyword, undefined, 1);
-      setResults(r.items);
+      localPage = await searchLocal(keyword, 60, 0);
+    } catch {
+      /* 忽略本地库异常 */
+    }
+    if (activeSearchRef.current !== searchId) return;
+    localTotalRef.current = localPage.total;
+    if (localPage.items.length > 0) {
+      setResults(localPage.items);
+      setSearching(false);
+    }
+
+    // 2) 网络搜索：成功则覆盖本地结果；失败/无结果时保留本地缓存
+    try {
+      const r = await searchVideo(searchId, keyword, undefined, 1);
+      if (activeSearchRef.current !== searchId) return;
       setSourcesTotal(r.sources_total);
       setSourcesResponding(r.sources_responding);
+      if (r.items.length > 0) {
+        setResults(r.items);
+        setLocalOnly(false);
+      } else if (localPage.items.length > 0) {
+        setLocalOnly(true);
+        toast("数据源暂无结果，已显示本地缓存内容", "info");
+      } else {
+        setResults([]);
+        setLocalOnly(false);
+      }
     } catch {
-      setResults([]);
-      setSourcesTotal(0);
-      setSourcesResponding(0);
-      toast("搜索失败", "error");
+      if (activeSearchRef.current !== searchId) return;
+      if (localPage.items.length > 0) {
+        setResults(localPage.items);
+        setLocalOnly(true);
+        toast("网络不可用，已显示本地缓存结果", "info");
+      } else {
+        setResults([]);
+        setSourcesTotal(0);
+        setSourcesResponding(0);
+        toast("搜索失败", "error");
+      }
     } finally {
-      setSearching(false);
+      if (activeSearchRef.current === searchId) setSearching(false);
     }
   }, []);
 
   const loadMore = useCallback(() => {
+    if (localOnly && submitted) {
+      // 离线模式：从本地片库继续翻页
+      const offset = results.length;
+      searchLocal(submitted, PAGE_SIZE, offset)
+        .then((page) => {
+          if (page.items.length > 0) {
+            setResults((prev) => mergeSearchResults(prev, page.items));
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
     setDisplayCount((prev) => prev + PAGE_SIZE);
-  }, []);
+  }, [localOnly, submitted, results.length]);
 
   // ── 取详情：插件源走 park 专用命令，采集源走 Apple CMS 详情接口 ──
   const loadDetail = useCallback(async (item: VideoItem) => {
@@ -155,42 +218,44 @@ function AppInner() {
     async (episodeLabel: string) => {
       const state = detailRef.current;
       if (!state) return false;
+      const tried = Array.from(triedSourcesRef.current);
       triedSourcesRef.current.add(sourceKeyOf(state.activeItem));
-      const pool = state.candidates
-        .filter((c) => !triedSourcesRef.current.has(sourceKeyOf(c)))
-        .slice(0, 2);
+      if (!tried.includes(sourceKeyOf(state.activeItem))) {
+        tried.push(sourceKeyOf(state.activeItem));
+      }
 
-      for (const cand of pool) {
-        triedSourcesRef.current.add(sourceKeyOf(cand));
-        let detail: VideoDetail | null = null;
-        try {
-          detail = await loadDetail(cand);
-        } catch {
-          continue;
+      try {
+        const outcome = await playbackFallback(
+          state.candidates,
+          tried,
+          episodeLabel,
+          2,
+        );
+        triedSourcesRef.current = new Set(outcome.tried);
+        if (outcome.active && outcome.detail) {
+          setPlaying(null);
+          setVideoInfo(null);
+          setDetailState({
+            detail: outcome.detail,
+            candidates: state.candidates,
+            activeItem: outcome.active,
+            // 换源后回到同一集（按标签 / 集数匹配，由 core 计算）
+            resumeEpisode: outcome.resumeEpisode ?? episodeLabel,
+          });
+          toast(`该源不可用，已自动切到「${outcome.active.source.name}」`, "info");
+          return true;
         }
-        if (!detail || (detail.episodes.length === 0 && detail.source_groups.length === 0)) {
-          continue;
-        }
-        setPlaying(null);
-        setVideoInfo(null);
-        setDetailState({
-          detail,
-          candidates: state.candidates,
-          activeItem: cand,
-          // 换源后回到同一集，用户不需要再手动找一遍
-          resumeEpisode: episodeLabel,
-        });
-        toast(`该源不可用，已自动切到「${cand.source.name}」`, "info");
-        return true;
+      } catch {
+        /* 全部失败时走下方统一提示 */
       }
       toast("所有来源都试过一遍仍无法播放，可稍后重试", "error");
       return false;
     },
-    [loadDetail],
+    [],
   );
 
   // ── 打开详情：主窗口内切换，不再新开窗口 ──
-  // 首选集数最多的源；该源失效时自动尝试下一个候选源
+  // 首选可用源（由 core 的播放策略按候选顺序探测）；该源失效时自动尝试下一个
   const openDetail = useCallback(
     async (group: TitleGroup, resumeEpisode?: string) => {
       if (group.candidates.length === 0) return;
@@ -199,31 +264,31 @@ function AppInner() {
       setVideoInfo(null);
       triedSourcesRef.current = new Set();
 
-      let detail: VideoDetail | null = null;
-      let active: VideoItem | null = null;
-      for (const cand of group.candidates.slice(0, 3)) {
-        try {
-          detail = await loadDetail(cand);
-          active = cand;
-          break;
-        } catch {
-          triedSourcesRef.current.add(sourceKeyOf(cand));
+      try {
+        const outcome = await playbackFallback(
+          group.candidates,
+          [],
+          resumeEpisode ?? "",
+          3,
+        );
+        triedSourcesRef.current = new Set(outcome.tried);
+        if (outcome.active && outcome.detail) {
+          setDetailState({
+            detail: outcome.detail,
+            candidates: group.candidates,
+            activeItem: outcome.active,
+            resumeEpisode: outcome.resumeEpisode ?? resumeEpisode,
+          });
+        } else {
+          toast("所有来源都暂时不可用，请稍后重试或换个片源", "error");
         }
-      }
-
-      if (detail && active) {
-        setDetailState({
-          detail,
-          candidates: group.candidates,
-          activeItem: active,
-          resumeEpisode,
-        });
-      } else {
+      } catch {
         toast("所有来源都暂时不可用，请稍后重试或换个片源", "error");
+      } finally {
+        setDetailLoading(false);
       }
-      setDetailLoading(false);
     },
-    [loadDetail],
+    [],
   );
 
   // ── 在详情内切换来源：重新拉取该源详情，保留其余候选 ──
@@ -322,10 +387,11 @@ function AppInner() {
     return () => window.removeEventListener("keydown", handler);
   }, [detailState, closeDetail]);
 
-  // ── 监听搜索结果增量推送 ──
+  // ── 监听搜索结果增量推送：只接收当前会话的事件 ──
   useEffect(() => {
     const unlisten = listen<SearchUpdateEvent>("search-update", (event) => {
-      const { items: newItems, sources_responding: sr } = event.payload;
+      const { items: newItems, sources_responding: sr, search_id } = event.payload;
+      if (search_id && search_id !== activeSearchRef.current) return;
       setResults((prev) => mergeSearchResults(prev, newItems));
       setSourcesResponding((prev) => Math.max(prev, sr));
     });
@@ -340,6 +406,8 @@ function AppInner() {
     setResults([]);
     setSearched(false);
     setSearching(false);
+    setLocalOnly(false);
+    activeSearchRef.current = "";
     setDisplayCount(PAGE_SIZE);
   }, []);
 

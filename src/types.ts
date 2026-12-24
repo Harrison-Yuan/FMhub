@@ -70,6 +70,8 @@ export const CORE_CATEGORIES: Category[] = [
 // 后端 search-update 事件的 payload
 
 export interface SearchUpdateEvent {
+  /** 搜索会话 id：前端只接受当前会话的增量推送 */
+  search_id: string;
   items: VideoItem[];
   sources_responding: number;
   elapsed_ms: number;

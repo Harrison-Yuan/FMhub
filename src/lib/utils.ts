@@ -110,7 +110,7 @@ export function sortGroupsByQuery(
   });
 }
 
-// ─── 最近观看 ───────────────────────────────────────────────────────────────
+// ─── 最近观看类型（读写逻辑在 lib/store.ts）───────────────────────────────────
 //
 // 记录「看了哪部片、哪一集」，首页顶部据此提供继续观看入口。
 // 只存重新打开详情所需的最小信息（源 api + 视频 id + 集数标签）。
@@ -126,41 +126,38 @@ export interface RecentEntry {
   at: number;
 }
 
-const RECENT_KEY = "mediafree:recent";
-const RECENT_LIMIT = 12;
+// ─── 剧集匹配（与 fm-core::playback 的规则保持一致）────────────────────────────
 
-export function readRecent(): RecentEntry[] {
-  try {
-    const raw = localStorage.getItem(RECENT_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+function stripGroupPrefix(label: string): string {
+  const trimmed = label.trim();
+  const pos = trimmed.lastIndexOf("·");
+  return pos === -1 ? trimmed : trimmed.slice(pos + 1).trim();
 }
 
-export function recordRecent(entry: Omit<RecentEntry, "at">): void {
-  try {
-    const rest = readRecent().filter(
-      (item) => !(item.apiUrl === entry.apiUrl && item.id === entry.id),
-    );
-    const next = [{ ...entry, at: Date.now() }, ...rest].slice(0, RECENT_LIMIT);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-  } catch {
-    /* localStorage 不可用时忽略 */
-  }
+function episodeNumber(label: string): number | null {
+  const match = stripGroupPrefix(label).match(/\d+/);
+  return match ? Number.parseInt(match[0], 10) : null;
 }
 
-export function removeRecent(apiUrl: string, id: string): void {
-  try {
-    const next = readRecent().filter(
-      (item) => !(item.apiUrl === apiUrl && item.id === id),
-    );
-    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
-  } catch {
-    /* ignore */
+/** 在剧集列表里定位目标集：完全一致 → 去分组前缀一致 → 集数数字一致 */
+export function findEpisodeIndex(
+  episodes: Array<{ label: string }>,
+  target: string | undefined,
+): number {
+  const wanted = (target || "").trim();
+  if (!wanted || episodes.length === 0) return -1;
+  const exact = episodes.findIndex((ep) => ep.label.trim() === wanted);
+  if (exact !== -1) return exact;
+  const cleanWanted = stripGroupPrefix(wanted);
+  const byClean = episodes.findIndex(
+    (ep) => stripGroupPrefix(ep.label) === cleanWanted,
+  );
+  if (byClean !== -1) return byClean;
+  const wantedNumber = episodeNumber(wanted);
+  if (wantedNumber !== null) {
+    return episodes.findIndex((ep) => episodeNumber(ep.label) === wantedNumber);
   }
+  return -1;
 }
 
 /** 获取来源的中文显示名 */

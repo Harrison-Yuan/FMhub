@@ -198,3 +198,56 @@ pub fn urlencode(s: &str) -> String {
     }
     r
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_group_episodes_with_prefix() {
+        let from = "量子源$$非凡源";
+        let urls = "第1集$https://a/1.m3u8#第2集$https://a/2.m3u8$$第1集$https://b/1.m3u8";
+        let eps = parse_episodes(from, urls);
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0].label, "量子源·第1集");
+        assert_eq!(eps[0].url, "https://a/1.m3u8");
+        assert_eq!(eps[2].label, "非凡源·第1集");
+    }
+
+    #[test]
+    fn source_groups_skip_non_m3u8_lines() {
+        let from = "分享页$$量子源$$红牛";
+        let urls = "https://share/page$$第1集$https://a/1.m3u8$$第1集$https://b/1.m3u8";
+        let groups = parse_source_groups(from, urls);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.source_name != "分享页"));
+        assert_eq!(groups[0].source_name, "量子源");
+
+        // 完全没有 m3u8 的源整体过滤
+        let groups = parse_source_groups("干源", "第1集$https://x/share.html");
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn normalizes_title_and_episode_numbers() {
+        assert_eq!(normalize_title(" 星辰变 · 第五季 "), "星辰变第五季");
+        assert_eq!(normalize_title("ＡＢＣ（一）"), "abc(一)");
+        assert_eq!(extract_episode_num("第12集"), Some(12));
+        assert_eq!(extract_episode_num("12"), Some(12));
+        assert_eq!(extract_episode_num("全集"), None);
+        assert_eq!(urlencode("庆余年 2"), "%E5%BA%86%E4%BD%99%E5%B9%B4%202");
+    }
+
+    #[test]
+    fn resolves_relative_poster_against_api_domain() {
+        assert_eq!(
+            resolve_poster("/upload/p.jpg", "https://cdn.example.com/api.php/provide/vod"),
+            "https://cdn.example.com/upload/p.jpg"
+        );
+        assert_eq!(
+            resolve_poster("https://img.example.com/p.jpg", "https://x/api"),
+            "https://img.example.com/p.jpg"
+        );
+        assert_eq!(resolve_poster("  ", "https://x/api"), "");
+    }
+}

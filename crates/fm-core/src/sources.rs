@@ -1,32 +1,26 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 // 视频源定义、发现与优先级查询策略
+//
+// 源清单以本地数据库为准（内置源初始化时写入，用户可增删/启停自定义源与
+// TVBox 配置）；仅在存储不可用时回退到代码内置常量，保证核心层可独立单测。
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::client::CLIENT;
 use crate::models::SourceDef;
+use crate::storage;
 
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-// ─── 源定义 ────────────────────────────────────────────────────────────────
+// ─── 默认源定义（首次启动时写入数据库）────────────────────────────────────
 
-/// 调试模式：单源验证
-///
-/// 设为 `Some("源名称")` 时只使用该源，便于逐平台验证。
-/// 设为 `None` 则使用全部源（正式模式）。
-pub const DEBUG_SINGLE_SOURCE: Option<&str> = None;
-
-/// 调试模式：仅使用 TVBox 发现源，跳过内置源
-/// 设为 `true` 时跳过 BUILTIN_SOURCES，仅从 TVBox 配置中发现源
-pub const DEBUG_TVBOX_ONLY: bool = false;
-
-/// TVBox 配置 URL 列表，从中发现 type=1 的视频源
-const TVBOX_CONFIGS: &[&str] = &[
+/// TVBox 配置地址，从中发现 type=1 的视频源
+pub const TVBOX_CONFIGS: &[&str] = &[
     "https://raw.liucn.cc/box/m.json",
     "https://file.alexlin1688.top/my_file/tvbox/alexlin_db06/ok_m01.json",
     "https://9280.kstore.vip/wex.json",
@@ -61,10 +55,8 @@ pub fn is_builtin_source(name: &str) -> bool {
 /// 按优先级并行收集异步任务结果
 ///
 /// 阶段 1：内置源优先（builtin_timeout 内等待）
-/// 阶段 2：TVBox 源次之（tvbox_timeout 内等待）
+/// 阶段 2：其它源次之（tvbox_timeout 内等待）
 /// 返回所有成功完成的结果（按完成顺序）
-///
-/// 若 `cancelled` 在某阶段超时后被设为 true，提醒调用方后续可中止相关工作。
 pub async fn collect_priority<T>(
     sources: &[SourceDef],
     build: impl Fn(&SourceDef) -> tokio::task::JoinHandle<T>,
@@ -109,7 +101,7 @@ pub async fn collect_priority<T>(
         }
     }
 
-    // Phase 2: TVBox sources
+    // Phase 2: 其它来源
     if !tvbox.is_empty() {
         let deadline = tokio::time::sleep(tvbox_timeout);
         tokio::pin!(deadline);
@@ -183,7 +175,7 @@ fn extract_type1(text: &str) -> Vec<SourceDef> {
 
 /// 去掉配置里自带的查询串（如 `?ac=list`），只保留 base，
 /// 便于与内置源去重，也避免拼出 `...?ac=list/?ac=detail` 这类坏地址。
-fn normalize_api_url(url: &str) -> String {
+pub fn normalize_api_url(url: &str) -> String {
     let base = match url.find('?') {
         Some(index) => &url[..index],
         None => url,
@@ -241,7 +233,8 @@ fn strip_comments(json: &str) -> String {
     r
 }
 
-fn idn_encode(url: &str) -> String {
+/// 中文域名转 punycode（reqwest 需要 ASCII 主机名）
+pub fn idn_encode(url: &str) -> String {
     use url::Url;
     if let Ok(p) = Url::parse(url) {
         return p.to_string();
@@ -265,23 +258,27 @@ fn idn_encode(url: &str) -> String {
 
 static SOURCES_CACHE: OnceLock<Mutex<Option<Vec<SourceDef>>>> = OnceLock::new();
 
-/// 收集所有可用视频源（内置源 + TVBox 发现的 type=1 源）
-///
-/// 当 `DEBUG_SINGLE_SOURCE` 设为 `Some(name)` 时，仅返回匹配的单个源，
-/// 用于逐平台验证。设为 `None` 时返回全部源（正式模式）。
+fn cache_cell() -> &'static Mutex<Option<Vec<SourceDef>>> {
+    SOURCES_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 清空源缓存（源配置变更后调用，下次查询重新读取数据库与 TVBox 配置）
+pub fn invalidate_cache() {
+    if let Ok(mut guard) = cache_cell().lock() {
+        *guard = None;
+    }
+}
+
+/// 收集所有可用视频源（启用的内置/自定义源 + 启用 TVBox 配置发现的 type=1 源）
 pub async fn collect_sources() -> Vec<SourceDef> {
-    // 已有缓存则直接返回
-    {
-        let cache = SOURCES_CACHE.get_or_init(|| Mutex::new(None));
-        let guard = cache.lock().await;
-        if let Some(ref cached) = *guard {
+    if let Ok(guard) = cache_cell().lock() {
+        if let Some(cached) = guard.as_ref() {
             return cached.clone();
         }
     }
 
-    let mut sources: Vec<SourceDef> = if DEBUG_TVBOX_ONLY {
-        eprintln!("[sources] debug: 跳过内置源，仅使用 TVBox 发现源");
-        Vec::new()
+    let mut sources: Vec<SourceDef> = if storage::is_ready() {
+        storage::enabled_sources()
     } else {
         BUILTIN_SOURCES
             .iter()
@@ -292,21 +289,31 @@ pub async fn collect_sources() -> Vec<SourceDef> {
             .collect()
     };
 
-    // TVBox 动态发现（除非单源调试模式中使用了已知源名称）
-    if DEBUG_SINGLE_SOURCE.is_none() {
+    let tvbox_configs: Vec<String> = if storage::is_ready() {
+        storage::enabled_tvbox_urls()
+    } else {
+        TVBOX_CONFIGS.iter().map(|s| s.to_string()).collect()
+    };
+
+    if !tvbox_configs.is_empty() {
         let mut seen: HashSet<String> = sources.iter().map(|s| s.url.clone()).collect();
         let mut tasks = Vec::new();
-        for &url in TVBOX_CONFIGS {
-            let u = idn_encode(url);
+        for raw in tvbox_configs {
+            let u = idn_encode(&raw);
             tasks.push(tokio::spawn(async move {
-                if let Ok(resp) = CLIENT.get(&u).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            return Some(String::from_utf8_lossy(&bytes).to_string());
-                        }
-                    }
+                let resp = CLIENT
+                    .get(&u)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
                 }
-                None
+                resp.bytes()
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
             }));
         }
         for r in join_all(tasks).await {
@@ -325,22 +332,43 @@ pub async fn collect_sources() -> Vec<SourceDef> {
         }
     }
 
-    // ── 单源调试模式过滤 ──
-    if let Some(debug_name) = DEBUG_SINGLE_SOURCE {
-        sources.retain(|s| {
-            let matched = s.name.contains(debug_name);
-            if !matched {
-                eprintln!("[sources] debug: 跳过 {}", s.name);
-            }
-            matched
-        });
-        eprintln!("[sources] debug: 仅使用 \"{}\" ({} 个源)", debug_name, sources.len());
-    } else {
-        eprintln!("[sources] {} type=1 XML API 源", sources.len());
+    eprintln!("[sources] {} 个采集源（启用中）", sources.len());
+    if let Ok(mut guard) = cache_cell().lock() {
+        *guard = Some(sources.clone());
     }
-
-    *SOURCES_CACHE.get().unwrap().lock().await = Some(sources.clone());
     sources
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn extracts_type1_sites_ignoring_comments_and_bad_entries() {
+        let config = r#"{
+            // 注释行
+            "sites": [
+                {"key": "a", "name": "好源", "type": 1, "api": "https://a.example.com/api.php/provide/vod/?ac=list"},
+                {"key": "b", "name": "JS源", "type": 3, "api": "csp_JS"},
+                {"key": "c", "name": "坏源", "type": 1, "api": "not-a-url"},
+                {"key": "d", "name": "", "type": 1, "api": "https://d.example.com/api"}
+            ]
+        }"#;
+        let sites = extract_type1(config);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].name, "好源");
+        assert_eq!(
+            normalize_api_url(&sites[0].url),
+            "https://a.example.com/api.php/provide/vod"
+        );
+    }
+
+    #[test]
+    fn strips_comments_but_keeps_urls_in_strings() {
+        let text = r#"{"a": "http://x/y", // tail comment
+        "b": 1}"#;
+        let cleaned = strip_comments(text);
+        let value: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(value["a"], "http://x/y");
+    }
+}

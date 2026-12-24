@@ -3,11 +3,16 @@ import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
 import { prefetchMedia } from "../lib/api";
 import type { VideoDetail, EpisodeItem, VideoItem } from "../types";
-import { cleanEpisodeLabel, getSourceDisplayName } from "../lib/utils";
+import { cleanEpisodeLabel, findEpisodeIndex, getSourceDisplayName } from "../lib/utils";
+import {
+  addFavorite,
+  getSetting,
+  isFavorite,
+  removeFavorite,
+  setSetting,
+} from "../lib/store";
 import { ProxiedImg } from "./ProxiedImg";
 import { toast } from "./Toast";
-
-const AUTO_NEXT_KEY = "mediafree:auto-next";
 
 interface Props {
   detail: VideoDetail;
@@ -73,13 +78,35 @@ export function DetailView({
   const streamSrc =
     videoUrl ?? (playing && !playing.startsWith("park://") ? playing : null);
 
-  // 进入详情自动播放：优先「继续观看」指定的集，否则第一集
+  // 收藏状态（按 源 + 视频 id 判断）
+  const [favorited, setFavorited] = useState(false);
+  useEffect(() => {
+    setFavorited(isFavorite(activeItem.source.api_url, activeItem.id));
+  }, [activeItem.source.api_url, activeItem.id]);
+
+  const toggleFavorite = () => {
+    if (favorited) {
+      removeFavorite(activeItem.source.api_url, activeItem.id);
+      setFavorited(false);
+      toast("已取消收藏", "info");
+    } else {
+      addFavorite({
+        title: detail.title,
+        poster: detail.poster,
+        id: activeItem.id,
+        apiUrl: activeItem.source.api_url,
+        sourceName: activeItem.source.name,
+      });
+      setFavorited(true);
+      toast("已加入收藏", "success");
+    }
+  };
+
+  // 进入详情自动播放：优先「继续观看」指定的集（按标签/集数匹配），否则第一集
   useEffect(() => {
     if (episodes.length > 0 && !playing) {
-      const target =
-        (resumeEpisode &&
-          episodes.find((ep) => ep.label === resumeEpisode)) ||
-        episodes[0];
+      const resumeIdx = findEpisodeIndex(episodes, resumeEpisode);
+      const target = (resumeIdx >= 0 && episodes[resumeIdx]) || episodes[0];
       setPlayingLabel(target.label);
       setPlayKey((k) => k + 1);
       onPlay(target.url, target.label);
@@ -116,10 +143,10 @@ export function DetailView({
 
   // ── 连播：上一集 / 下一集 / 播完自动接下一集 ──
   const [autoNext, setAutoNext] = useState(
-    () => localStorage.getItem(AUTO_NEXT_KEY) !== "0",
+    () => getSetting("auto_next", "1") !== "0",
   );
   useEffect(() => {
-    localStorage.setItem(AUTO_NEXT_KEY, autoNext ? "1" : "0");
+    setSetting("auto_next", autoNext ? "1" : "0");
   }, [autoNext]);
 
   const currentIndex = episodes.findIndex((e) => e.label === playingLabel);
@@ -160,7 +187,8 @@ export function DetailView({
       const index = (activeGroup + step) % groups.length;
       if (triedGroupsRef.current.has(index)) continue;
       const eps = groups[index]?.episodes ?? [];
-      const target = eps.find((ep) => ep.label === label) ?? eps[0];
+      const epIdx = findEpisodeIndex(eps, label);
+      const target = (epIdx >= 0 && eps[epIdx]) || eps[0];
       if (!target) continue;
       triedGroupsRef.current.add(index);
       fallingBackRef.current = true;
@@ -245,7 +273,8 @@ export function DetailView({
     setShowAll(epCount <= 30);
 
     if (prevLabel && newGroup) {
-      const sameEp = newGroup.episodes.find((ep) => ep.label === prevLabel);
+      const epIdx = findEpisodeIndex(newGroup.episodes, prevLabel);
+      const sameEp = epIdx >= 0 ? newGroup.episodes[epIdx] : undefined;
       if (sameEp) {
         setPlayingLabel(sameEp.label);
         setPlayKey((k) => k + 1);
@@ -469,6 +498,18 @@ export function DetailView({
                       {episodes.length} 集
                     </span>
                   )}
+                  <button
+                    onClick={toggleFavorite}
+                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-all duration-200 active:scale-[0.96]"
+                    style={{
+                      background: favorited ? "var(--blue-bg)" : "var(--secondary)",
+                      color: favorited ? "var(--blue)" : "var(--muted-foreground)",
+                      border: `1px solid ${favorited ? "var(--blue-border)" : "transparent"}`,
+                    }}
+                    title={favorited ? "取消收藏" : "加入收藏"}
+                  >
+                    {favorited ? "★ 已收藏" : "☆ 收藏"}
+                  </button>
                 </div>
               </div>
             </div>

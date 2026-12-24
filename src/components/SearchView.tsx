@@ -1,20 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Category } from "../types";
 import { CORE_CATEGORIES } from "../types";
-import { fetchCategories, fetchSubcategories, searchCategory, searchVideo, parkProxyAvailable, parkListSources, type ParkSourceInfo } from "../lib/api";
+import { fetchCategories, fetchSubcategories, searchCategory, searchVideo, nextSearchId, parkProxyAvailable, parkListSources, type ParkSourceInfo } from "../lib/api";
 import {
   posterFallbackStyle,
   groupByTitle,
   normalizeTitle,
-  readRecent,
-  removeRecent,
   type TitleGroup,
-  type RecentEntry,
 } from "../lib/utils";
+import {
+  readFavorites,
+  readRecent,
+  removeFavorite,
+  removeRecent,
+  type FavoriteEntry,
+} from "../lib/store";
 import { SidebarMenu } from "./SidebarMenu";
 import { SearchBar } from "./SearchBar";
 import { ProxiedImg } from "./ProxiedImg";
 import { ParkView } from "./ParkView";
+import { SourceManager } from "./SourceManager";
 import {
   Chip,
   EmptyState,
@@ -81,7 +86,10 @@ export function SearchView({
   const [homeActive, setHomeActive] = useState(true);
 
   // ── 首页 ──
-  const [recent, setRecent] = useState<RecentEntry[]>([]);
+  const [recent, setRecent] = useState<ReturnType<typeof readRecent>>([]);
+  const [favorites, setFavorites] = useState<FavoriteEntry[]>([]);
+  /** 源管理弹窗 */
+  const [sourceManagerOpen, setSourceManagerOpen] = useState(false);
   const [homeGroups, setHomeGroups] = useState<TitleGroup[]>([]);
   const [homeLoading, setHomeLoading] = useState(true);
   const [homePage, setHomePage] = useState(1);
@@ -109,7 +117,7 @@ export function SearchView({
   const parkWarmedRef = useRef(false);
 
   // ── 固定分类：从后端结果中挑核心 5 类，取不到就用本地兜底 ──
-  useEffect(() => {
+  const refreshCategories = () => {
     fetchCategories()
       .then((list) => {
         const picked: Category[] = [];
@@ -122,6 +130,9 @@ export function SearchView({
         if (picked.length >= 3) setCategories(picked);
       })
       .catch(() => undefined);
+  };
+  useEffect(() => {
+    refreshCategories();
   }, []);
 
   // ── 代理检测：决定 AI 短剧入口是否可用；窗口聚焦时复查（代理开关实时生效）──
@@ -155,10 +166,11 @@ export function SearchView({
   // ── 首页：最近观看 + 最近更新 ──
   /** 浏览类查询：等所有源都回报，避免只显示最快那个源的内容 */
   const searchBrowse = (page: number) =>
-    searchVideo("", undefined, page, undefined, undefined, undefined, true);
+    searchVideo(nextSearchId(), "", undefined, page, undefined, undefined, undefined, true);
 
   const loadHome = () => {
     setRecent(readRecent());
+    setFavorites(readFavorites());
     setHomeLoading(true);
     setHomePage(1);
     setHomeHasMore(true);
@@ -173,6 +185,7 @@ export function SearchView({
 
   useEffect(() => {
     setRecent(readRecent());
+    setFavorites(readFavorites());
     // 从详情返回时 App 仍保留搜索结果，无需重复拉首页
     if (!searched) loadHome();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -237,10 +250,12 @@ export function SearchView({
   // 所以「全部」= 并发聚合各二级分类，并支持继续往下翻页。
   const loadAggregate = async (names: string[], reset: boolean) => {
     if (reset) aggPagesRef.current = {};
+    // 同一批并发请求共享一个搜索会话，避免后发请求把先发请求取消掉
+    const batchId = nextSearchId();
     const requests = names.slice(0, 10).map((name) => {
       const page = reset ? 1 : (aggPagesRef.current[name] ?? 1) + 1;
       aggPagesRef.current[name] = page;
-      return searchCategory(name, page, true).catch(() => null);
+      return searchCategory(name, page, true, batchId).catch(() => null);
     });
     const settled = await Promise.all(requests);
     const items = settled.flatMap((r) => r?.items ?? []);
@@ -403,7 +418,15 @@ export function SearchView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, hasMore, catHasMore, homeHasMore, catPage, homePage, paused]);
 
-  const openRecent = (entry: RecentEntry) => {
+  /** 从「继续观看 / 收藏」直接打开详情：构造一个最小候选 */
+  const openEntry = (entry: {
+    title: string;
+    poster: string;
+    id: string;
+    apiUrl: string;
+    sourceName: string;
+    episode?: string;
+  }) => {
     const pseudo: TitleGroup = {
       key: normalizeTitle(entry.title),
       title: entry.title,
@@ -431,6 +454,14 @@ export function SearchView({
     onSelectGroup(pseudo, entry.episode || undefined);
   };
 
+  /** 源配置变更后：刷新分类映射，首页视图下重新拉取内容 */
+  const handleSourcesChanged = () => {
+    refreshCategories();
+    if (homeActive && !activeCat && !parkActive && !searched && !searching) {
+      loadHome();
+    }
+  };
+
   return (
     <div
       className="flex h-screen w-screen overflow-hidden animate-fade-in"
@@ -447,6 +478,7 @@ export function SearchView({
         onSelectPark={handleParkClick}
         tvMode={tvMode}
         onToggleTv={onToggleTv}
+        onOpenSources={() => setSourceManagerOpen(true)}
       />
 
       <main className="flex flex-1 flex-col overflow-hidden">
@@ -539,9 +571,9 @@ export function SearchView({
                         key={`${entry.apiUrl}-${entry.id}`}
                         role="button"
                         tabIndex={0}
-                        onClick={() => openRecent(entry)}
+                        onClick={() => openEntry(entry)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") openRecent(entry);
+                          if (e.key === "Enter") openEntry(entry);
                         }}
                         className="group tv-recent w-[132px] shrink-0 cursor-pointer text-left"
                       >
@@ -580,6 +612,78 @@ export function SearchView({
                             className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity duration-200 group-hover:opacity-100 hover:bg-black/75"
                             title="从继续观看移除"
                             aria-label={`移除 ${entry.title}`}
+                          >
+                            <svg
+                              className="h-3 w-3"
+                              fill="none"
+                              stroke="currentColor"
+                              viewBox="0 0 24 24"
+                            >
+                              <path
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                strokeWidth={2.2}
+                                d="M6 18L18 6M6 6l12 12"
+                              />
+                            </svg>
+                          </button>
+                        </div>
+                        <p
+                          className="mt-2 truncate text-[13px] font-medium group-hover:text-[var(--blue)]"
+                          style={{ color: "var(--foreground)" }}
+                        >
+                          {entry.title}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {favorites.length > 0 && (
+                <>
+                  <SectionTitle title="我的收藏" className="px-8 pt-4" />
+                  <div className="scrollbar-none flex gap-4 overflow-x-auto px-8 pb-2">
+                    {favorites.map((entry) => (
+                      <div
+                        key={`${entry.apiUrl}-${entry.id}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openEntry(entry)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") openEntry(entry);
+                        }}
+                        className="group tv-recent w-[132px] shrink-0 cursor-pointer text-left"
+                      >
+                        <div
+                          className="relative overflow-hidden rounded-xl"
+                          style={{ aspectRatio: "3/4" }}
+                        >
+                          <div
+                            className="absolute inset-0 flex items-center justify-center"
+                            style={posterFallbackStyle(entry.title)}
+                          >
+                            <span className="text-3xl font-bold text-white/90">
+                              {entry.title.charAt(0)}
+                            </span>
+                          </div>
+                          {entry.poster && (
+                            <ProxiedImg
+                              src={entry.poster}
+                              alt={entry.title}
+                              title={entry.title}
+                              className="absolute inset-0 h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                            />
+                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeFavorite(entry.apiUrl, entry.id);
+                              setFavorites(readFavorites());
+                            }}
+                            className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity duration-200 group-hover:opacity-100 hover:bg-black/75"
+                            title="取消收藏"
+                            aria-label={`取消收藏 ${entry.title}`}
                           >
                             <svg
                               className="h-3 w-3"
@@ -712,6 +816,13 @@ export function SearchView({
           )}
         </div>
       </main>
+
+      {sourceManagerOpen && (
+        <SourceManager
+          onClose={() => setSourceManagerOpen(false)}
+          onChanged={handleSourcesChanged}
+        />
+      )}
     </div>
   );
 }
