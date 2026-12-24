@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "awesome-zhuiju-desktop"
-version = "0.6.1"
+version = "0.7.0"
 description = "FM 多源聚合视频搜索桌面端"
 authors = ["you"]
 edition = "2021"
