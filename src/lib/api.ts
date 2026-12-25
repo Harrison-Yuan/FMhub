@@ -228,6 +228,20 @@ export function encodeExtraHeaders(
   }
 }
 
+/** 还原 encodeExtraHeaders 的结果（跨窗口传递鉴权头时用） */
+export function decodeExtraHeaders(
+  encoded?: string | null,
+): Record<string, string> | undefined {
+  if (!encoded) return undefined;
+  try {
+    const json = decodeURIComponent(escape(atob(encoded)));
+    const parsed = JSON.parse(json) as Record<string, string>;
+    return Object.keys(parsed).length > 0 ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 把任意 CDN 地址包装成本地代理地址（带访问令牌） */
 export function buildProxyUrl(
   info: ProxyInfo,
@@ -284,6 +298,7 @@ export interface MediaLineRank {
 /** 并发探测同一集的多条线路，返回按可用性 + 延迟排序的下标顺序 */
 export async function raceMediaLines(
   lines: MediaLine[],
+  budgetMs?: number,
 ): Promise<MediaLineRank[]> {
   try {
     return await invoke<MediaLineRank[]>("race_media_lines", {
@@ -292,6 +307,7 @@ export async function raceMediaLines(
         referer: line.referer ?? "",
         hdr: encodeExtraHeaders(line.headers) ?? null,
       })),
+      budgetMs: budgetMs ?? null,
     });
   } catch {
     return [];
@@ -383,6 +399,88 @@ export async function seriesSkipPlan(
 export async function setKeepAwake(active: boolean): Promise<void> {
   try {
     await invoke("set_keep_awake", { active });
+  } catch {
+    /* ignore */
+  }
+}
+
+// ─── 悬浮小窗（桌面端）────────────────────────────────────────────────────────
+
+export interface FloatEpisode {
+  label: string;
+  url: string;
+}
+
+export interface FloatRequest {
+  /** 原始播放地址（小窗内自行拼代理地址） */
+  src: string;
+  referer?: string;
+  /** base64(JSON)，与代理地址的 hdr 参数一致 */
+  hdr?: string | null;
+  title: string;
+  episode: string;
+  onTop?: boolean;
+  autoNext?: boolean;
+  queue?: FloatEpisode[];
+}
+
+/** 打开（或复用）悬浮小窗 */
+export async function floatOpen(request: FloatRequest): Promise<boolean> {
+  try {
+    await invoke("float_open", { request });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 关闭悬浮小窗并把焦点交回主窗口 */
+export async function floatClose(): Promise<void> {
+  try {
+    await invoke("float_close");
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 小窗置顶开关 */
+export async function floatSetOntop(onTop: boolean): Promise<void> {
+  try {
+    await invoke("float_set_ontop", { onTop });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 小窗首次加载时取回待播内容 */
+export async function floatTake(): Promise<FloatRequest | null> {
+  try {
+    return await invoke<FloatRequest | null>("float_take");
+  } catch {
+    return null;
+  }
+}
+
+/** 从后端读某一集的进度（跨窗口同步用：小窗写的进度主窗口内存里没有） */
+export async function fetchStoredProgress(
+  title: string,
+  episode: string,
+): Promise<number> {
+  try {
+    return await invoke<number>("progress_get", { title, episode });
+  } catch {
+    return 0;
+  }
+}
+
+/** 交接播放前把位置同步落库，等它写完再开下一个窗口 */
+export async function persistProgress(
+  title: string,
+  episode: string,
+  seconds: number,
+): Promise<void> {
+  try {
+    await invoke("progress_set", { title, episode, seconds });
   } catch {
     /* ignore */
   }

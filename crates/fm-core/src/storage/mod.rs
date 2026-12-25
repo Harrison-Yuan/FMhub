@@ -206,11 +206,14 @@ mod tests {
         assert!(setting_bool("missing", true));
 
         progress_set("某剧", "第1集", 120.5);
+        assert!(progress_get("某剧", "第1集") - 120.5 < 0.01);
+        assert_eq!(progress_get("某剧", "第2集"), 0.0);
         let list = progress_list();
         assert!(list
             .iter()
             .any(|p| p.title == "某剧" && p.episode == "第1集" && (p.seconds - 120.5).abs() < 0.01));
         progress_clear("某剧", "第1集");
+        assert_eq!(progress_get("某剧", "第1集"), 0.0);
         assert!(!progress_list().iter().any(|p| p.title == "某剧"));
 
         recent_record("某剧", "", "v1", "https://a/api", "A源", "第1集");

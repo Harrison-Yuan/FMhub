@@ -1,7 +1,22 @@
 import { useState, useEffect, useRef } from "react";
 import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
-import { playbackLinePlan, prefetchMedia, raceMediaLines } from "../lib/api";
+import {
+  encodeExtraHeaders,
+  fetchStoredProgress,
+  persistProgress,
+  playbackLinePlan,
+  prefetchMedia,
+  raceMediaLines,
+} from "../lib/api";
+import {
+  closeFloatingPlayer,
+  floatingPlays,
+  onFloatingPlayerClosed,
+  openFloatingPlayer,
+  readFloatPinned,
+  supportsFloatingPlayer,
+} from "../lib/floating";
 import type { VideoDetail, EpisodeItem, VideoItem } from "../types";
 import { cleanEpisodeLabel, findEpisodeIndex, formatClock, getSourceDisplayName } from "../lib/utils";
 import {
@@ -26,6 +41,7 @@ import {
   getSetting,
   isFavorite,
   removeFavorite,
+  setProgress,
   setSetting,
 } from "../lib/store";
 import { ProxiedImg } from "./ProxiedImg";
@@ -34,6 +50,9 @@ import { diag } from "../lib/diag";
 
 /** 片头/片尾跳过秒数上限（与 fm-core::playback::SERIES_SKIP_MAX_SECONDS 对齐） */
 const SKIP_MAX_SECONDS = 600;
+
+/** 起播前竞速的预算：宁可多等不到 1 秒，也不要对着坏线路等 12 秒首帧超时 */
+const PRE_RACE_BUDGET_MS = 900;
 
 function clampSkip(value: unknown): number {
   const num = Math.round(Number(value));
@@ -106,6 +125,9 @@ export function DetailView({
   // 自动换线路：记录本集已经失败过的分组，避免来回兜圈子
   const triedGroupsRef = useRef<Set<number>>(new Set());
   const fallingBackRef = useRef(false);
+  // 起播只引导一次；竞速结果不得覆盖用户已经手动选好的集
+  const bootedRef = useRef(false);
+  const userPickedRef = useRef(false);
 
   // ── 续播提示 & 下一集倒计时（借鉴红果的「播完自动接下一集」体验）──
   const [resumeSeconds, setResumeSeconds] = useState(0);
@@ -233,30 +255,98 @@ export function DetailView({
     setSetting("danmaku_settings", JSON.stringify(next));
   };
 
-  /** 同一集在各分组（线路）下的地址，用于后台竞速 */
-  const candidateLines = (): { url: string; referer?: string }[] => {
-    const label = playingLabel;
-    if (!label) return [];
-    return groups.map((group) => {
-      const index = findEpisodeIndex(group.episodes, label);
-      const episode = index >= 0 ? group.episodes[index] : group.episodes[0];
-      const url = episode?.url ?? "";
-      if (!url || url.startsWith("park://")) return { url: "" };
-      let referer: string | undefined;
-      try {
-        referer = new URL(url).origin + "/";
-      } catch {
-        referer = undefined;
-      }
-      return { url, referer };
+  // ── 悬浮小窗：把正在看的这集摘到置顶小窗，主窗口回到列表挑片 ──
+  const [detached, setDetached] = useState(false);
+  const [resumeSignal, setResumeSignal] = useState(0);
+  const positionRef = useRef(0);
+  const detachedRef = useRef(false);
+  detachedRef.current = detached;
+  const floatSupported = useRef(supportsFloatingPlayer());
+
+  /**
+   * 交给（或更新）悬浮小窗。
+   * `carrySeconds` 只在「把主窗口正在播的这一集摘出去」时为真：先把位置落库，
+   * 小窗 hydrate 完就能接上同一秒。换源 / 换集时不能带，否则会把旧集的位置
+   * 写进新集的进度里。
+   * 连播队列只带已经拿到直链的集，插件源按集解析、不进队列。
+   */
+  const detachToFloatingPlayer = async (
+    src?: string,
+    label?: string,
+    carrySeconds = false,
+  ) => {
+    const url = src ?? streamSrc;
+    const playing = label ?? playingLabel;
+    if (!url || !playing) return;
+    const seconds = positionRef.current;
+    if (carrySeconds && seconds > 5) {
+      setProgress(detail.title, playing, seconds);
+      await persistProgress(detail.title, playing, seconds);
+    }
+    const at = findEpisodeIndex(episodes, playing);
+    const queue = (at >= 0 ? episodes.slice(at + 1) : episodes.slice(1))
+      .slice(0, 20)
+      .filter((episode) => episode.url && !episode.url.startsWith("park://"))
+      .map((episode) => ({ label: episode.label, url: episode.url }));
+    const opened = await openFloatingPlayer({
+      src: url,
+      referer: videoReferer ?? "",
+      hdr: encodeExtraHeaders(videoHeaders) ?? null,
+      title: detail.title,
+      episode: playing,
+      onTop: readFloatPinned(),
+      autoNext: getSetting("auto_next", "1") !== "0",
+      queue,
     });
+    if (!opened) {
+      toast("打开小窗失败，当前平台可能不支持", "error");
+      return;
+    }
+    setDetached(true);
+  };
+
+  // 小窗关闭：读回它在库里写下的位置，主窗口接着播
+  useEffect(() => {
+    if (!detached) return;
+    const title = detail.title;
+    const label = playingLabel;
+    const unlisten = onFloatingPlayerClosed(async () => {
+      const seconds = await fetchStoredProgress(title, label);
+      if (seconds > 1) setProgress(title, label, seconds);
+      setDetached(false);
+      setResumeSignal((n) => n + 1);
+      diag("float", `收回主窗口 at ${seconds.toFixed(1)}s ep="${label}"`);
+    });
+    return unlisten;
+  }, [detached, detail.title, playingLabel]);
+
+  /** 同一集在各分组（线路）下的地址；保留分组下标，竞速结果才能映射回线路 */
+  const candidateLines = (
+    label: string,
+  ): { group: number; url: string; referer?: string }[] => {
+    if (!label) return [];
+    return groups
+      .map((group, index) => {
+        const at = findEpisodeIndex(group.episodes, label);
+        const episode = at >= 0 ? group.episodes[at] : group.episodes[0];
+        const url = episode?.url ?? "";
+        if (!url || url.startsWith("park://")) return { group: index, url: "" };
+        let referer: string | undefined;
+        try {
+          referer = new URL(url).origin + "/";
+        } catch {
+          referer = undefined;
+        }
+        return { group: index, url, referer };
+      })
+      .filter((line) => line.url);
   };
 
   // 起播后后台竞速：不阻塞当前播放，只为「换线路」给出更快的顺序
   useEffect(() => {
     if (!raceLines || groups.length < 2 || !playingLabel) return;
     if (!playing) return;
-    const lines = candidateLines().filter((line) => line.url);
+    const lines = candidateLines(playingLabel);
     if (lines.length < 2) return;
     const key = `${activeItem.id}::${playingLabel}::${groups.length}`;
     if (raceKeyRef.current === key) return;
@@ -264,7 +354,10 @@ export function DetailView({
     let cancelled = false;
     void raceMediaLines(lines).then((ranks) => {
       if (cancelled || ranks.length === 0) return;
-      const order = ranks.filter((rank) => rank.ok).map((rank) => rank.index);
+      const order = ranks
+        .filter((rank) => rank.ok)
+        .map((rank) => lines[rank.index]?.group)
+        .filter((group): group is number => group !== undefined);
       if (order.length > 0) {
         lineOrderRef.current = order;
         const fastest = order[0];
@@ -316,31 +409,93 @@ export function DetailView({
     }
   };
 
-  // 进入详情自动播放：优先「继续观看」指定的集（按标签/集数匹配），否则第一集
+  /**
+   * 起播前择优：并发探测本集在各线路下的地址（极短预算），
+   * 只有当前线路明显更慢或探测不通时才改选，避免为几十毫秒抖线路。
+   */
+  const pickStartLine = async (
+    label: string,
+    fallback: { group: number; url: string },
+  ): Promise<{ group: number; url: string }> => {
+    if (!raceLines || groups.length < 2) return fallback;
+    const pool = candidateLines(label).slice(0, 3);
+    if (pool.length < 2) return fallback;
+    const ranks = await raceMediaLines(pool, PRE_RACE_BUDGET_MS);
+    const at = pool.findIndex((line) => line.group === fallback.group);
+    const mine = at >= 0 ? ranks.find((rank) => rank.index === at) : undefined;
+    const best = ranks.find((rank) => rank.ok);
+    const chosen = best ? pool[best.index] : undefined;
+    const bestMs = best?.latencyMs ?? 0;
+    if (!chosen || chosen.group === fallback.group) return fallback;
+    const faster = !!mine?.ok && bestMs + 120 < mine.latencyMs;
+    if (!faster && mine?.ok) return fallback;
+    diag(
+      "race",
+      `起播选线路「${getSourceDisplayName(groups[chosen.group]?.source_name ?? "")}」 ${bestMs}ms`,
+    );
+    return { group: chosen.group, url: chosen.url };
+  };
+
+  // 进入详情自动播放：优先「继续观看」/ 上次看到的集（按标签/集数匹配），否则第一集。
+  // 开了竞速时先用极短预算并发探测各线路，直接从最快可用的线路起播，
+  // 避免点开后对着坏线路干等 12 秒首帧超时才换。
   useEffect(() => {
-    if (episodes.length > 0 && !playing) {
-      const resumeIdx = findEpisodeIndex(episodes, resumeEpisode);
-      const target = (resumeIdx >= 0 && episodes[resumeIdx]) || episodes[0];
-      setPlayingLabel(target.label);
+    if (episodes.length === 0 || playing || bootedRef.current) return;
+    bootedRef.current = true;
+    const resumeIdx = findEpisodeIndex(episodes, resumeEpisode);
+    const target = (resumeIdx >= 0 && episodes[resumeIdx]) || episodes[0];
+    const label = target.label;
+    if (resumeIdx > 0) {
+      toast(`已回到上次观看的「${cleanEpisodeLabel(label)}」`, "info");
+    }
+    // 这部剧已经在小窗里播（比如换源导致详情页重建）：主窗口继续让位，
+    // 把新源里同一集的地址推给小窗，避免出现两个画面。
+    if (floatingPlays(detail.title)) {
+      setPlayingLabel(label);
+      void detachToFloatingPlayer(target.url, label);
+      return;
+    }
+    let cancelled = false;
+    const boot = async () => {
+      const line = await pickStartLine(label, {
+        group: activeGroup,
+        url: target.url,
+      });
+      // 竞速期间用户已经手动选集，结果作废
+      if (cancelled || userPickedRef.current) return;
+      const eps = groups[line.group]?.episodes ?? [];
+      if (line.group !== activeGroup) {
+        setActiveGroup(line.group);
+        setShowAll(eps.length <= 30);
+        lineOrderRef.current = [line.group];
+      }
+      setPlayingLabel(label);
       setPlayKey((k) => k + 1);
-      onPlay(target.url, target.label);
+      onPlay(line.url, label);
       // 后台预取弹幕
       if (detail?.title) {
         import("@tauri-apps/api/core").then(({ invoke }) => {
           invoke("fetch_danmaku", {
             title: detail.title,
-            episodeLabel: target.label,
+            episodeLabel: label,
           }).catch(() => {});
         });
       }
-    }
-    // 只在 episodes 变化时触发，不含 playing
+    };
+    void boot();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodes]);
 
   const handlePlay = (url: string, label: string) => {
     // 手动选集 / 立即播放下一集：取消待执行的倒计时
     clearUpNext();
+    // 用户主动选集 → 起播引导与竞速结果都不再覆盖它
+    userPickedRef.current = true;
+    // 小窗在播：新一集直接交给小窗，主窗口继续让位，避免出现两个画面
+    if (detachedRef.current) void detachToFloatingPlayer(url, label);
     // 用户主动选集 → 这一集的每条线路都重新给一次机会，竞速结果也重新算
     triedGroupsRef.current = new Set();
     raceKeyRef.current = "";
@@ -603,11 +758,50 @@ export function DetailView({
                   introSkip={introSkip}
                   outroSkip={outroSkip}
                   danmaku={danmaku}
+                  detached={detached}
+                  resumeSignal={resumeSignal}
+                  positionRef={positionRef}
                   onEnded={handleEnded}
                   onError={(reason) => void handleError(reason)}
                   onRetry={handleRetry}
                 />
               </div>
+              {/* 已交给小窗：主画面让位，只留一块提示面板 */}
+              {detached && (
+                <div
+                  className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3"
+                  style={{
+                    background: "rgba(0,0,0,0.86)",
+                    backdropFilter: "blur(6px)",
+                  }}
+                >
+                  <p
+                    className="text-[15px] font-medium"
+                    style={{ color: "rgba(255,255,255,0.78)" }}
+                  >
+                    正在小窗播放 ·{" "}
+                    {cleanEpisodeLabel(playingLabel) || detail.title}
+                  </p>
+                  <p
+                    className="max-w-[62%] text-center text-[11.5px] leading-relaxed"
+                    style={{ color: "rgba(255,255,255,0.45)" }}
+                  >
+                    选集、换线路、换源都会同步到小窗；关闭小窗后进度回到这里续播。
+                  </p>
+                  <button
+                    type="button"
+                    className="mt-1 rounded-xl px-5 py-2 text-[13px] font-semibold"
+                    style={{
+                      background: "var(--gradient-hero)",
+                      color: "#fff",
+                      boxShadow: "0 12px 30px rgba(99,102,241,0.34)",
+                    }}
+                    onClick={() => void closeFloatingPlayer()}
+                  >
+                    回到主窗口播放
+                  </button>
+                </div>
+              )}
               {/* 播放器呈现工具条：清晰度 / 画面模式 / 锐化 / 跳过 / 弹幕 / 防休眠 / 关灯 */}
               <div className="fm-player-toolbar absolute right-4 top-4 z-40 flex flex-wrap items-center justify-end gap-1.5">
                 <button
@@ -819,6 +1013,24 @@ export function DetailView({
                 >
                   竞速
                 </button>
+                {floatSupported.current && (
+                  <button
+                    type="button"
+                    className="fm-player-tool-btn"
+                    aria-pressed={detached}
+                    onClick={() => {
+                      if (detached) void closeFloatingPlayer();
+                      else void detachToFloatingPlayer(undefined, undefined, true);
+                    }}
+                    title={
+                      detached
+                        ? "关闭小窗，回到主窗口播放"
+                        : "把这一集摘到置顶小窗：主窗口可以继续挑片、选集会自动同步"
+                    }
+                  >
+                    小窗
+                  </button>
+                )}
                 <button
                   type="button"
                   className="fm-player-tool-btn"

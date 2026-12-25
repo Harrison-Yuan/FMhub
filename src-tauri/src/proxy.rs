@@ -1352,8 +1352,9 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 并发探测多条线路，返回按可用性 + 延迟排序的下标顺序
-pub async fn race_lines(lines: Vec<LineSpec>) -> Vec<LineRank> {
+/// 并发探测多条线路，返回按可用性 + 延迟排序的下标顺序。
+/// `budget` 用于「起播前竞速」这类需要更短等待的场景，缺省为 `RACE_BUDGET`。
+pub async fn race_lines(lines: Vec<LineSpec>, budget: Option<Duration>) -> Vec<LineRank> {
     if lines.len() < 2 {
         return lines
             .iter()
@@ -1375,7 +1376,7 @@ pub async fn race_lines(lines: Vec<LineSpec>) -> Vec<LineRank> {
         .enumerate()
         .map(|(index, line)| (index, host_of(&line.url)))
         .collect();
-    let outcomes = race::race(targets, race::RACE_BUDGET, {
+    let outcomes = race::race(targets, budget.unwrap_or(race::RACE_BUDGET), {
         let owned = shared.clone();
         move |index, _host| {
             let captured = owned.clone();
@@ -1790,7 +1791,7 @@ mod tests {
                 hdr: None,
             },
         ];
-        let ranks = race_lines(lines).await;
+        let ranks = race_lines(lines, None).await;
         assert_eq!(ranks.len(), 2);
         assert_eq!(ranks[0].index, 1, "可用线路应排在失效线路之前");
         assert!(ranks[0].ok);

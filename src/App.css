@@ -744,6 +744,66 @@ select option {
   transition: opacity 0.25s ease;
 }
 
+/* ── 悬浮小窗：一条极窄控制条 + 播放器占满其余空间 ── */
+.fm-float-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: #000;
+  color: #e5e7eb;
+}
+.fm-float-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 34px;
+  padding: 0 8px 0 12px;
+  background: rgba(14, 14, 20, 0.96);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.fm-float-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.78);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fm-float-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.76);
+  font-size: 11.5px;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.fm-float-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.fm-float-btn[aria-pressed="true"] {
+  border-color: rgba(129, 140, 248, 0.55);
+  background: rgba(99, 102, 241, 0.26);
+  color: #e0e7ff;
+}
+.fm-float-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.fm-float-empty {
+  margin: auto;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

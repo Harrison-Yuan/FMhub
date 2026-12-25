@@ -4,6 +4,7 @@
 // 业务逻辑全部在 fm-core（跨端可复用、可单测）；这里只做薄封装。
 // ═══════════════════════════════════════════════════════════════════════════════
 
+mod float;
 mod keep_awake;
 mod park;
 mod proxy;
@@ -284,8 +285,12 @@ async fn prefetch_media(
 
 /// 多线路竞速：并发探测同一集的候选线路，返回按可用性/延迟排序的下标
 #[tauri::command]
-async fn race_media_lines(lines: Vec<proxy::LineSpec>) -> Vec<proxy::LineRank> {
-    proxy::race_lines(lines).await
+async fn race_media_lines(
+    lines: Vec<proxy::LineSpec>,
+    budget_ms: Option<u64>,
+) -> Vec<proxy::LineRank> {
+    let budget = budget_ms.map(std::time::Duration::from_millis);
+    proxy::race_lines(lines, budget).await
 }
 
 /// 代理缓存与线路健康统计（诊断面板用）
@@ -321,6 +326,12 @@ fn setting_set(key: String, value: String) -> Result<(), String> {
 #[tauri::command]
 fn progress_list() -> Vec<storage::ProgressRow> {
     storage::progress_list()
+}
+
+/// 单集进度（悬浮小窗关闭后，主窗口从库里取回最新位置）
+#[tauri::command]
+fn progress_get(title: String, episode: String) -> f64 {
+    storage::progress_get(&title, &episode)
 }
 
 #[tauri::command]
@@ -530,9 +541,14 @@ pub fn run() {
             race_media_lines,
             proxy_stats,
             set_keep_awake,
+            float::float_open,
+            float::float_close,
+            float::float_set_ontop,
+            float::float_take,
             settings_get_all,
             setting_set,
             progress_list,
+            progress_get,
             progress_set,
             progress_clear,
             recent_list,

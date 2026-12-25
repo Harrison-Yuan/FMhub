@@ -47,6 +47,12 @@ interface Props {
   outroSkip?: number;
   /** 弹幕显示设置 */
   danmaku?: DanmakuSettings;
+  /** 已交给悬浮小窗播放：本画面暂停，看门狗与进度写入一并让位 */
+  detached?: boolean;
+  /** 自增一次 = 按库里的最新进度重新起播（小窗收回主窗口时用） */
+  resumeSignal?: number;
+  /** 宿主读取当前播放位置（转交小窗时用），由播放器持续刷新 */
+  positionRef?: { current: number };
   /** 播完回调：用于自动连播下一集 */
   onEnded?: () => void;
   /** 播放失败（含首帧超时 / 解码黑屏）：上报失败类型，由上层决定换线路 / 换源 */
@@ -135,6 +141,9 @@ export function VideoPlayer({
   introSkip = 0,
   outroSkip = 0,
   danmaku = DANMAKU_DEFAULTS,
+  detached = false,
+  resumeSignal = 0,
+  positionRef,
   onEnded,
   onError,
   onRetry,
@@ -228,6 +237,11 @@ export function VideoPlayer({
   const danmakuSettingsRef = useRef(danmaku);
   danmakuSettingsRef.current = danmaku;
   const danmakuBlockKeyRef = useRef(danmaku.blocklist.join("|"));
+  // 悬浮小窗接管中：本画面只保留画面，播控 / 看门狗 / 进度写入都让给小窗
+  const detachedRef = useRef(detached);
+  detachedRef.current = detached;
+  // 接管期间欠着的换源/换集，收回主窗口时补做
+  const pendingSwitchRef = useRef(false);
 
   // 窗口全屏状态（Tauri 窗口全屏，而非浏览器 Fullscreen API）
   const isFullscreenRef = useRef(false);
@@ -293,6 +307,9 @@ export function VideoPlayer({
     if (!art) return;
     const video = art.video as HTMLVideoElement;
     const target = activeProgressTargetRef.current;
+    if (positionRef) positionRef.current = video.currentTime;
+    // 交给小窗播放时进度由小窗写；但显式交接（force）仍要落一次，对方才接得上
+    if (detachedRef.current && !force) return;
     if (
       !target.title ||
       !Number.isFinite(video.currentTime) ||
@@ -306,7 +323,7 @@ export function VideoPlayer({
     if (video.currentTime > 5 && video.duration - video.currentTime > 10) {
       setProgress(target.title, target.episode, video.currentTime);
     }
-  }, []);
+  }, [positionRef]);
 
   const clearMetaHandler = useCallback((video: HTMLVideoElement) => {
     if (metaHandlerRef.current) {
@@ -320,7 +337,7 @@ export function VideoPlayer({
    * 由上层决定「换线路 → 换源」，全部失败时保留错误遮罩供手动重试。
    */
   const reportError = useCallback((reason: PlayerFailureKind = "unknown") => {
-    if (disposedRef.current || errorFiredRef.current) return;
+    if (disposedRef.current || errorFiredRef.current || detachedRef.current) return;
     errorFiredRef.current = true;
     window.clearTimeout(stallTimerRef.current);
     window.clearTimeout(decodeCheckTimerRef.current);
@@ -1137,6 +1154,67 @@ export function VideoPlayer({
     [attachHls, engageKeepAwake, reportError, saveProgress, toggleWindowFullscreen],
   );
 
+  // ── 交给悬浮小窗：先落一次进度，再暂停画面并停掉看门狗 ──
+  useEffect(() => {
+    const art = artRef.current;
+    const video = art?.video as HTMLVideoElement | undefined;
+    if (!detached) return;
+    window.clearTimeout(stallTimerRef.current);
+    window.clearTimeout(decodeCheckTimerRef.current);
+    isPlayingRef.current = false;
+    saveProgress(true);
+    try {
+      hlsRef.current?.stopLoad();
+    } catch {
+      /* ignore */
+    }
+    try {
+      video?.pause();
+    } catch {
+      /* ignore */
+    }
+    engageKeepAwake(false);
+  }, [detached, engageKeepAwake, saveProgress]);
+
+  // ── 小窗收回主窗口：换过集就重新挂源，没换过就按库里的进度接着播 ──
+  useEffect(() => {
+    if (resumeSignal === 0 || detached) return;
+    if (pendingSwitchRef.current) {
+      // 小窗期间用户选过集：这里补一次真正的换源（进度按库里的走）
+      pendingSwitchRef.current = false;
+      appliedRef.current = { ...appliedRef.current, url: "" };
+      setRetryCount((count) => count + 1);
+      return;
+    }
+    const art = artRef.current;
+    const video = art?.video as HTMLVideoElement | undefined;
+    if (!video) return;
+    const target = activeProgressTargetRef.current;
+    const seconds = getProgress(target.title, target.episode);
+    diag("player", `resume from float signal at ${seconds.toFixed(1)}s`);
+    try {
+      hlsRef.current?.startLoad(seconds > 1 ? seconds : undefined);
+    } catch {
+      /* ignore */
+    }
+    if (seconds > 1) {
+      try {
+        video.currentTime = seconds;
+      } catch {
+        /* ignore */
+      }
+    }
+    void video.play().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resumeSignal, detached]);
+
+  // ── 窗口关闭 / 刷新前把进度落库（小窗与主窗口互相接管都依赖它）──
+  useEffect(() => {
+    const flush = () => saveProgress(true);
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, [saveProgress]);
+
   // ── 弹幕设置：样式即时生效；屏蔽词变化时重载弹幕列表以重新过滤 ──
   useEffect(() => {
     const plugin = danmukuRef.current;
@@ -1163,6 +1241,11 @@ export function VideoPlayer({
   // ── 换源：只更新同一个播放器 ──
   useEffect(() => {
     if (!url || proxyInfo === null) return;
+    // 小窗接管中不拉流；记一笔欠着的切换，收回主窗口时再补
+    if (detachedRef.current) {
+      pendingSwitchRef.current = true;
+      return;
+    }
     const ref = referer || domain(url);
     const isHls = isM3u8(url);
     const src = buildProxyUrl(proxyInfo, url, ref, extraHeaders);

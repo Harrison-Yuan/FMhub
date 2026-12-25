@@ -215,6 +215,29 @@ export function setSetting(key: string, value: string): void {
 
 // ─── 播放进度 ────────────────────────────────────────────────────────────────
 
+/** 每部剧最近一次实际观看的集：跨会话重开时直接落到那一集，而不是第一集 */
+function lastEpisodeKey(title: string): string {
+  return `last_episode::${title}`;
+}
+
+export function rememberLastEpisode(title: string, episode: string): void {
+  if (!title || !episode) return;
+  const key = lastEpisodeKey(title);
+  if (state.settings[key] === episode) return;
+  void settingSet(key, episode);
+}
+
+/** 取某部剧上次看到的集；没有记录时退回最近观看列表里的集 */
+export function getLastEpisode(title: string | undefined): string {
+  if (!title) return "";
+  const saved = state.settings[lastEpisodeKey(title)];
+  if (saved) return saved;
+  const hit = state.recent.find(
+    (item) => item.title === title && !!item.episode,
+  );
+  return hit?.episode ?? "";
+}
+
 export function getProgress(title: string | undefined, episode: string | undefined): number {
   if (!title) return 0;
   const value = state.progress[progressKey(title, episode || "")];
@@ -233,6 +256,8 @@ export function setProgress(
     delete state.progress[key];
   } else {
     state.progress[key] = value;
+    // 真正看过这一集，才把它记为「续播目标集」
+    rememberLastEpisode(title, episode || "");
   }
   if (usingBackend) {
     invoke("progress_set", {

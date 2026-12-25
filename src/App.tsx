@@ -9,7 +9,7 @@ import {
   parkDetail,
   parkVideos,
 } from "./lib/api";
-import { recordRecent } from "./lib/store";
+import { getLastEpisode, recordRecent } from "./lib/store";
 import { isParkSource, parkKey, parkRemoteId, parseParkEpisode } from "./lib/park";
 import { toast, ToastContainer } from "./components/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -265,12 +265,14 @@ function AppInner() {
       setPlaying(null);
       setVideoInfo(null);
       triedSourcesRef.current = new Set();
+      // 没有显式指定集时（普通点卡片进来），落到上次真正看过的那一集
+      const target = resumeEpisode || getLastEpisode(group.title);
 
       try {
         const outcome = await playbackFallback(
           group.candidates,
           [],
-          resumeEpisode ?? "",
+          target,
           3,
         );
         triedSourcesRef.current = new Set(outcome.tried);
@@ -279,7 +281,7 @@ function AppInner() {
             detail: outcome.detail,
             candidates: group.candidates,
             activeItem: outcome.active,
-            resumeEpisode: outcome.resumeEpisode ?? resumeEpisode,
+            resumeEpisode: outcome.resumeEpisode ?? (target || undefined),
           });
         } else {
           toast("所有来源都暂时不可用，请稍后重试或换个片源", "error");
