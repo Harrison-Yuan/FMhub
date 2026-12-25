@@ -159,12 +159,14 @@ export async function playbackLinePlan(
   total: number,
   tried: number[],
   failure?: PlayerFailureKind | null,
+  prefer?: number[],
 ): Promise<LinePlan> {
   return invoke<LinePlan>("playback_line_plan", {
     active,
     total,
     tried,
     failure: failure ?? null,
+    prefer: prefer && prefer.length > 0 ? prefer : null,
   });
 }
 
@@ -214,6 +216,18 @@ export async function getProxyPort(): Promise<number> {
   return (await getProxyInfo()).port;
 }
 
+/** 把额外请求头编码成代理使用的 base64(JSON) */
+export function encodeExtraHeaders(
+  headers?: Record<string, string>,
+): string | undefined {
+  if (!headers || Object.keys(headers).length === 0) return undefined;
+  try {
+    return btoa(unescape(encodeURIComponent(JSON.stringify(headers))));
+  } catch {
+    return undefined;
+  }
+}
+
 /** 把任意 CDN 地址包装成本地代理地址（带访问令牌） */
 export function buildProxyUrl(
   info: ProxyInfo,
@@ -225,30 +239,94 @@ export function buildProxyUrl(
   let out = `http://127.0.0.1:${info.port}/proxy?url=${encodeURIComponent(
     target,
   )}&ref=${encodeURIComponent(referer)}`;
-  if (extraHeaders && Object.keys(extraHeaders).length > 0) {
-    try {
-      const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(extraHeaders))));
-      out += `&hdr=${encodeURIComponent(b64)}`;
-    } catch {
-      /* 忽略编码失败，退化为不带额外头 */
-    }
-  }
+  const b64 = encodeExtraHeaders(extraHeaders);
+  if (b64) out += `&hdr=${encodeURIComponent(b64)}`;
   if (info.token) out += `&tok=${encodeURIComponent(info.token)}`;
   return out;
 }
 
-/** 预取下一集：后台拉取清单并预热代理分片缓存，失败不影响播放 */
+/** 预取下一集：后台拉取清单并预热代理分块缓存；返回是否预热到内容 */
 export async function prefetchMedia(
   url: string,
   referer?: string,
-): Promise<void> {
+  headers?: Record<string, string>,
+): Promise<boolean> {
   try {
-    await invoke("prefetch_media", {
+    return await invoke<boolean>("prefetch_media", {
       url,
       referer: referer ?? null,
+      hdr: encodeExtraHeaders(headers) ?? null,
     });
   } catch {
-    /* ignore */
+    return false;
+  }
+}
+
+// ─── 多线路竞速 / 代理统计 ────────────────────────────────────────────────────
+
+export interface MediaLine {
+  url: string;
+  referer?: string;
+  headers?: Record<string, string>;
+}
+
+export interface MediaLineRank {
+  /** 对应传入 lines 的下标 */
+  index: number;
+  ok: boolean;
+  latencyMs: number;
+  acceptRanges: boolean;
+  size: number;
+  host: string;
+  status: number;
+}
+
+/** 并发探测同一集的多条线路，返回按可用性 + 延迟排序的下标顺序 */
+export async function raceMediaLines(
+  lines: MediaLine[],
+): Promise<MediaLineRank[]> {
+  try {
+    return await invoke<MediaLineRank[]>("race_media_lines", {
+      lines: lines.map((line) => ({
+        url: line.url,
+        referer: line.referer ?? "",
+        hdr: encodeExtraHeaders(line.headers) ?? null,
+      })),
+    });
+  } catch {
+    return [];
+  }
+}
+
+export interface CacheStats {
+  bytes: number;
+  blocks: number;
+  files: number;
+  hits: number;
+  misses: number;
+}
+
+export interface HostStat {
+  host: string;
+  ok: number;
+  fail: number;
+  ewmaMs: number;
+  cooling: boolean;
+}
+
+export interface ProxyStats {
+  port: number;
+  blocks: CacheStats;
+  whole: CacheStats;
+  hosts: HostStat[];
+}
+
+/** 代理分块缓存与线路健康统计 */
+export async function getProxyStats(): Promise<ProxyStats | null> {
+  try {
+    return await invoke<ProxyStats>("proxy_stats");
+  } catch {
+    return null;
   }
 }
 

@@ -117,6 +117,30 @@ pub fn next_line_index(
         .find(|index| !tried.contains(index))
 }
 
+/// 带优先顺序的线路兜底：先按 `prefer`（如竞速结果的快慢顺序）挑未尝试过的线路，
+/// 没命中再退回从当前线路开始的循环顺序。
+pub fn next_line_index_pref(
+    prefer: &[usize],
+    active: usize,
+    total: usize,
+    tried: &[usize],
+    failure: Option<FailureKind>,
+) -> Option<usize> {
+    if total == 0 || !should_try_next_source(failure) {
+        return None;
+    }
+    let active = active % total;
+    if let Some(index) = prefer
+        .iter()
+        .filter(|index| **index < total && **index != active && !tried.contains(index))
+        .copied()
+        .next()
+    {
+        return Some(index);
+    }
+    next_line_index(active, total, tried, failure)
+}
+
 /// 下一个候选源：跳过已尝试过的，按给定顺序取前 `limit` 个
 pub fn next_source_candidates<'a>(
     candidates: &'a [VideoItem],
@@ -338,6 +362,22 @@ mod tests {
         // 用户取消时不再自动换线路
         assert_eq!(
             next_line_index(0, 3, &[0], Some(FailureKind::Cancelled)),
+            None
+        );
+    }
+
+    #[test]
+    fn prefer_order_wins_over_rotation() {
+        // 竞速结果：线路 2 最快 → 失败后应先试 2
+        assert_eq!(next_line_index_pref(&[2, 1], 0, 3, &[0], None), Some(2));
+        // 已试过的优先线路被跳过
+        assert_eq!(next_line_index_pref(&[2, 1], 0, 3, &[0, 2], None), Some(1));
+        // 越界 / 当前线路的优先项被忽略，退回循环顺序
+        assert_eq!(next_line_index_pref(&[0, 9], 0, 3, &[0], None), Some(1));
+        // 优先列表为空时等价于循环顺序
+        assert_eq!(next_line_index_pref(&[], 1, 3, &[1], None), Some(2));
+        assert_eq!(
+            next_line_index_pref(&[2], 0, 3, &[0], Some(FailureKind::Cancelled)),
             None
         );
     }

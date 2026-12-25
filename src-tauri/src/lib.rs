@@ -165,16 +165,24 @@ pub struct LinePlan {
 }
 
 /// 同源多线路兜底决策：由 core 统一计算下一条未尝试的线路。
+/// `prefer` 为竞速得到的线路顺序（越靠前越优），为空时按循环顺序。
 #[tauri::command]
 fn playback_line_plan(
     active: usize,
     total: usize,
     tried: Vec<usize>,
     failure: Option<String>,
+    prefer: Option<Vec<usize>>,
 ) -> LinePlan {
     let failure = failure.as_deref().map(playback::FailureKind::parse);
     LinePlan {
-        index: playback::next_line_index(active, total, &tried, failure),
+        index: playback::next_line_index_pref(
+            &prefer.unwrap_or_default(),
+            active,
+            total,
+            &tried,
+            failure,
+        ),
     }
 }
 
@@ -248,10 +256,26 @@ async fn get_proxy_info() -> ProxyInfo {
     }
 }
 
-/// 预取下一集：在后台拉取清单并预热代理分片缓存
+/// 预取下一集：在后台拉取清单并预热代理分片缓存（返回是否预热到内容）
 #[tauri::command]
-async fn prefetch_media(url: String, referer: Option<String>) {
-    proxy::prefetch_media(url, referer).await;
+async fn prefetch_media(
+    url: String,
+    referer: Option<String>,
+    hdr: Option<String>,
+) -> bool {
+    proxy::prefetch_media(url, referer, hdr).await
+}
+
+/// 多线路竞速：并发探测同一集的候选线路，返回按可用性/延迟排序的下标
+#[tauri::command]
+async fn race_media_lines(lines: Vec<proxy::LineSpec>) -> Vec<proxy::LineRank> {
+    proxy::race_lines(lines).await
+}
+
+/// 代理缓存与线路健康统计（诊断面板用）
+#[tauri::command]
+fn proxy_stats() -> proxy::ProxyStats {
+    proxy::stats()
 }
 
 /// 播放期间防休眠（桌面端系统级；Android 由前端 Wake Lock 兜底）
@@ -485,6 +509,8 @@ pub fn run() {
             get_proxy_port,
             get_proxy_info,
             prefetch_media,
+            race_media_lines,
+            proxy_stats,
             set_keep_awake,
             settings_get_all,
             setting_set,

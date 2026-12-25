@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   addSource,
   addTvboxConfig,
+  getProxyStats,
   listSources,
   listTvboxConfigs,
   reloadSources,
@@ -9,6 +10,7 @@ import {
   removeTvboxConfig,
   setSourceEnabled,
   setTvboxEnabled,
+  type ProxyStats,
   type SourceRow,
   type TvboxRow,
 } from "../lib/api";
@@ -30,6 +32,19 @@ const inputStyle: React.CSSProperties = {
   color: "var(--foreground)",
 };
 
+/** 字节数格式化（缓存统计展示用） */
+function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value >= 10 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+}
+
 /**
  * 源管理：内置/自定义采集源、TVBox 配置、TLS 策略与诊断日志导出。
  * 所有配置落本地 SQLite，变更后立即失效源缓存，下次搜索生效。
@@ -44,15 +59,24 @@ export function SourceManager({ onClose, onChanged }: Props) {
   const [tlsFallback, setTlsFallback] = useState(
     () => getSetting("allow_insecure_tls", "1") !== "0",
   );
+  const [raceLines, setRaceLines] = useState(
+    () => getSetting("race_lines", "1") !== "0",
+  );
+  const [stats, setStats] = useState<ProxyStats | null>(null);
   const [diagPath, setDiagPath] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, t] = await Promise.all([listSources(), listTvboxConfigs()]);
+      const [s, t, proxy] = await Promise.all([
+        listSources(),
+        listTvboxConfigs(),
+        getProxyStats(),
+      ]);
       setSources(s);
       setTvbox(t);
+      setStats(proxy);
     } finally {
       setLoading(false);
     }
@@ -126,6 +150,17 @@ export function SourceManager({ onClose, onChanged }: Props) {
       next
         ? "已允许：证书校验失败时回退宽松模式（兼容证书异常的源）"
         : "已启用严格证书校验：证书异常将直接报错",
+      "info",
+    );
+  };
+
+  const handleRaceChange = (next: boolean) => {
+    setRaceLines(next);
+    setSetting("race_lines", next ? "1" : "0");
+    toast(
+      next
+        ? "已开启多线路竞速：起播后并发探测各线路，失败时优先切到最快的可用线路"
+        : "已关闭多线路竞速：失败时按线路列表顺序依次尝试",
       "info",
     );
   };
@@ -433,6 +468,63 @@ export function SourceManager({ onClose, onChanged }: Props) {
                     </span>
                   </span>
                 </label>
+                <label className="mb-3 flex cursor-pointer items-start gap-2.5 rounded-xl px-3 py-2.5" style={{ border: "1px solid var(--border)" }}>
+                  <input
+                    type="checkbox"
+                    checked={raceLines}
+                    onChange={(event) => handleRaceChange(event.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="text-[12.5px] leading-relaxed">
+                    多线路竞速与分块缓存
+                    <span className="block text-[11px]" style={{ color: "var(--text-tertiary)" }}>
+                      起播后并发探测同一集的其他线路，按实测延迟排序用于自动换线；MP4 直链按 512KB 分块缓存，来回拖动进度不再重复下载。
+                    </span>
+                  </span>
+                </label>
+                {stats && stats.port > 0 && (
+                  <div
+                    className="mb-3 rounded-xl px-3 py-2.5 text-[11.5px] leading-relaxed"
+                    style={{
+                      border: "1px solid var(--border)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                      <span>
+                        分块缓存 {fmtBytes(stats.blocks.bytes)} / {stats.blocks.blocks} 块（
+                        {stats.blocks.files} 个文件）
+                      </span>
+                      <span>
+                        命中 {stats.blocks.hits} · 回源 {stats.blocks.misses}
+                      </span>
+                      <span>清单/分片缓存 {fmtBytes(stats.whole.bytes)}</span>
+                    </div>
+                    {stats.hosts.length > 0 && (
+                      <div
+                        className="mt-2 flex flex-wrap gap-1.5"
+                        style={{ color: "var(--text-tertiary)" }}
+                      >
+                        {stats.hosts.slice(0, 6).map((host) => (
+                          <span
+                            key={host.host}
+                            className="rounded px-1.5 py-0.5 text-[10.5px]"
+                            style={{
+                              background: host.cooling
+                                ? "rgba(255,149,0,0.16)"
+                                : "var(--secondary)",
+                              color: host.cooling ? "#ff9f0a" : "var(--text-secondary)",
+                            }}
+                            title={`${host.ok} 次成功 / ${host.fail} 次失败`}
+                          >
+                            {host.host} {host.ewmaMs > 0 ? `${host.ewmaMs}ms` : "—"}
+                            {host.cooling ? " · 冷却" : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     onClick={() => void handleExport()}

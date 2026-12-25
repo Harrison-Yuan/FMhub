@@ -38,6 +38,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 base64 = "0.22"
 encoding_rs = "0.8"
 getrandom = "0.4"
+sha2 = "0.10"
 thiserror = "2"
 
 # macOS/Android 需要 bindgen 生成 QuickJS 绑定（与上游 park-runtime 一致）

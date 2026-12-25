@@ -10,8 +10,8 @@
 //     这样无论是 hls.js 还是系统原生 HLS，后续子请求都会继续走代理
 //   - 允许 HTTP/2 连接复用，避免每个分片重新握手
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -25,6 +25,9 @@ use url::Url;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use fm_core::m3u8;
 use fm_core::net::is_forbidden_target;
+
+mod cache;
+mod race;
 
 /// 全局代理用 HTTP 客户端（no_proxy 绕过系统代理）
 ///
@@ -136,115 +139,181 @@ pub fn get_proxy_port() -> Option<u16> {
     PROXY_PORT.get().copied()
 }
 
-// ── 分片缓存（内存 LRU） ──
-const CACHE_TTL: Duration = Duration::from_secs(3600);
-const CACHE_MAX_ENTRY: usize = 8 * 1024 * 1024;
-const CACHE_MAX_TOTAL: usize = 128 * 1024 * 1024;
+// ── 缓存（实现在 proxy/cache.rs）──────────────────────────────────────────────
+//
+// 两级：整响应缓存（清单 / 分片 / KEY）+ 分块缓存（MP4 直链 Range 复用）。
 
-#[derive(Clone)]
-struct CacheEntry {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Arc<Vec<u8>>,
-}
-
-struct CacheState {
-    map: HashMap<String, (Instant, CacheEntry)>,
-    order: VecDeque<String>,
-    total: usize,
-}
-
-impl CacheState {
-    fn new() -> Self {
-        CacheState {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            total: 0,
-        }
-    }
-
-    fn get(&mut self, key: &str) -> Option<CacheEntry> {
-        let now = Instant::now();
-        match self.map.get(key) {
-            Some((expires, _)) if *expires > now => {}
-            Some(_) => {
-                self.remove(key);
-                return None;
-            }
-            None => return None,
-        }
-        let entry = self.map.get(key)?.1.clone();
-        self.touch(key);
-        Some(entry)
-    }
-
-    fn touch(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|item| item == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.to_string());
-    }
-
-    fn remove(&mut self, key: &str) {
-        if let Some((_, entry)) = self.map.remove(key) {
-            self.total = self.total.saturating_sub(entry.body.len());
-        }
-        if let Some(pos) = self.order.iter().position(|item| item == key) {
-            self.order.remove(pos);
-        }
-    }
-
-    fn put(&mut self, key: String, entry: CacheEntry) {
-        let size = entry.body.len();
-        if size == 0 || size > CACHE_MAX_ENTRY {
-            return;
-        }
-        self.remove(&key);
-        while self.total + size > CACHE_MAX_TOTAL {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((_, old)) = self.map.remove(&oldest) {
-                self.total = self.total.saturating_sub(old.body.len());
-            }
-        }
-        self.total += size;
-        self.map
-            .insert(key.clone(), (Instant::now() + CACHE_TTL, entry));
-        self.order.push_back(key);
-    }
-}
-
-static PROXY_CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<CacheState> {
-    PROXY_CACHE.get_or_init(|| Mutex::new(CacheState::new()))
-}
-
-fn cache_lookup(key: &str) -> Option<CacheEntry> {
-    cache().lock().ok().and_then(|mut state| state.get(key))
-}
-
-fn cache_store(key: String, entry: CacheEntry) {
-    if let Ok(mut state) = cache().lock() {
-        state.put(key, entry);
-    }
-}
-
-fn cache_key(target: &str, referer: &str, hdr: Option<&str>, range: Option<&str>) -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
-        target,
-        referer,
-        hdr.unwrap_or(""),
-        range.unwrap_or("")
-    )
-}
+pub use cache::{cache_key, cache_lookup, cache_store, CacheEntry, CACHE_MAX_ENTRY};
+use cache::{
+    block_get, block_index_of, block_put, block_span, meta_get, meta_put, parse_byte_range,
+    parse_total_size, stream_key, BlockMeta, BLOCK_MAX_AGGREGATE, BLOCK_MAX_FILE, BLOCK_SIZE,
+};
+pub use race::HostSnapshot;
 
 async fn serve_cached(writer: &mut OwnedWriteHalf, entry: &CacheEntry) -> std::io::Result<()> {
     write_head(writer, entry.status, &entry.headers, Some(entry.body.len())).await?;
     writer.write_all(&entry.body).await
 }
+
+/// 回源取一个对齐分块；返回（块字节, 文件总长, 是否支持 Range, Content-Type）
+async fn fetch_block(
+    stream: &str,
+    target_url: &str,
+    referer_header: &str,
+    origin_header: &str,
+    extra_headers: &[(String, String)],
+    index: usize,
+    total: Option<u64>,
+) -> Option<(Vec<u8>, u64, bool, String)> {
+    let (start, end) = match total {
+        Some(total) if total > 0 => block_span(index, total),
+        _ => {
+            let first = index as u64 * BLOCK_SIZE as u64;
+            (first, first + BLOCK_SIZE as u64 - 1)
+        }
+    };
+    let resp = send_with_tls_fallback(|client| {
+        let mut request = client
+            .request(Method::GET, target_url)
+            .header("Referer", referer_header)
+            .header("Origin", origin_header)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .header("Range", format!("bytes={start}-{end}"));
+        for (name, value) in extra_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request
+    })
+    .await
+    .ok()?;
+    let status = resp.status().as_u16();
+    if status == 416 {
+        // 缓存里的总长度已不可信（文件变更），作废该流的元信息
+        cache::invalidate(stream);
+        return None;
+    }
+    if status != 206 {
+        return None;
+    }
+    let content_range = response_header(&resp, "content-range");
+    let total = parse_total_size(content_range.as_deref())?;
+    let content_type = response_header(&resp, "content-type")
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((bytes.to_vec(), total, true, content_type))
+}
+
+/// 用分块缓存满足 Range 请求：命中则直接回 206，返回 true。
+/// 未命中 / 上游不支持分块 / 区间过大时返回 false，由调用方走流式转发。
+async fn serve_range_from_cache(
+    writer: &mut OwnedWriteHalf,
+    target_url: &str,
+    referer_header: &str,
+    origin_header: &str,
+    hdr_b64: Option<&str>,
+    extra_headers: &[(String, String)],
+    request_range: &str,
+) -> bool {
+    let stream = stream_key(target_url, referer_header, hdr_b64);
+    let mut meta = match meta_get(&stream) {
+        Some(meta) if meta.accept_ranges && meta.total > 0 && meta.total <= BLOCK_MAX_FILE => meta,
+        Some(_) => return false,
+        None => {
+            // 没有元信息时只为「从头开始」的请求回源取首块，避免为随机区间多拉 512KB
+            let spec = request_range
+                .trim()
+                .to_ascii_lowercase()
+                .strip_prefix("bytes=")
+                .unwrap_or("")
+                .to_string();
+            if !(spec == "0-" || spec.starts_with("0-")) {
+                return false;
+            }
+            match fetch_block(&stream, target_url, referer_header, origin_header, extra_headers, 0, None).await {
+                Some((bytes, total, _, content_type)) if total > 0 && total <= BLOCK_MAX_FILE => {
+                    block_put(&stream, 0, bytes);
+                    let meta = BlockMeta {
+                        total,
+                        accept_ranges: true,
+                        content_type,
+                        at: Instant::now(),
+                    };
+                    meta_put(&stream, meta.clone());
+                    meta
+                }
+                _ => return false,
+            }
+        }
+    };
+
+    let Some((start, end)) = parse_byte_range(Some(request_range), meta.total) else {
+        return false;
+    };
+    let first = block_index_of(start);
+    let last = block_index_of(end);
+    if last.saturating_sub(first) + 1 > BLOCK_MAX_AGGREGATE {
+        return false;
+    }
+    for index in first..=last {
+        if block_get(&stream, index).is_some() {
+            continue;
+        }
+        let Some((bytes, total, _, content_type)) = fetch_block(
+            &stream,
+            target_url,
+            referer_header,
+            origin_header,
+            extra_headers,
+            index,
+            Some(meta.total),
+        )
+        .await
+        else {
+            return false;
+        };
+        // 上游报告的总长度变化（换线路/重编码）：旧块不再可信
+        if total != meta.total {
+            cache::invalidate(&stream);
+            meta = BlockMeta { total, accept_ranges: true, content_type, at: Instant::now() };
+            meta_put(&stream, meta.clone());
+        }
+        block_put(&stream, index, bytes);
+    }
+
+    let mut body: Vec<u8> = Vec::with_capacity((end - start + 1) as usize);
+    for index in first..=last {
+        let Some(bytes) = block_get(&stream, index) else {
+            return false;
+        };
+        let (block_start, block_end) = block_span(index, meta.total);
+        let from = start.max(block_start) - block_start;
+        let to = end.min(block_end) - block_start;
+        let Some(slice) = bytes.get(from as usize..=to as usize) else {
+            return false;
+        };
+        body.extend_from_slice(slice);
+    }
+
+    let headers = vec![
+        ("content-type".to_string(), meta.content_type.clone()),
+        (
+            "content-range".to_string(),
+            format!("bytes {start}-{end}/{}", meta.total),
+        ),
+        ("accept-ranges".to_string(), "bytes".to_string()),
+        ("cache-control".to_string(), "no-store".to_string()),
+    ];
+    if write_head(writer, 206, &headers, Some(body.len())).await.is_err() {
+        return true;
+    }
+    let _ = writer.write_all(&body).await;
+    true
+}
+
 
 fn urlencoding(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -536,11 +605,30 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
         request_range.as_deref(),
     );
 
-    // ── 命中分片缓存直接返回 ──
+    // ── 命中整响应缓存直接返回 ──
     if method == "GET" {
         if let Some(entry) = cache_lookup(&cache_key_value) {
             let _ = serve_cached(&mut writer, &entry).await;
             return;
+        }
+    }
+
+    // ── Range 请求优先走分块缓存（MP4 拖动进度可复用已下载的块） ──
+    if method == "GET" {
+        if let Some(range) = request_range.as_deref() {
+            if serve_range_from_cache(
+                &mut writer,
+                &target_url,
+                &referer_header,
+                &origin_header,
+                hdr_b64.as_deref(),
+                &extra_headers,
+                range,
+            )
+            .await
+            {
+                return;
+            }
         }
     }
 
@@ -759,14 +847,21 @@ fn percent_decode(s: &str) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// 下一集预取：拉取清单，预热 KEY / MAP / 前两个分片
+// 下一集预取
+//
+// HLS：拉清单，预热 KEY / MAP / 前两个分片（整响应缓存）。
+// 直链文件（MP4 等）：预热首个对齐分块并记录总长度，起播即可命中分块缓存。
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// 预取入口（由 Tauri 命令调用，失败时静默忽略）
-pub async fn prefetch_media(url: String, referer: Option<String>) {
+/// 预取入口（由 Tauri 命令调用）：返回是否预热到了内容，供前端做失败退避
+pub async fn prefetch_media(
+    url: String,
+    referer: Option<String>,
+    hdr: Option<String>,
+) -> bool {
     let url = url.trim().to_string();
     if url.is_empty() {
-        return;
+        return false;
     }
     // 同一时间只跑一个预取；用户快速切集时直接跳过，避免请求堆积
     static PREFETCH_LOCK: OnceLock<TokioMutex<()>> = OnceLock::new();
@@ -775,7 +870,7 @@ pub async fn prefetch_media(url: String, referer: Option<String>) {
         .try_lock()
         .ok()
     else {
-        return;
+        return false;
     };
     let referer = referer
         .filter(|value| !value.trim().is_empty())
@@ -784,21 +879,36 @@ pub async fn prefetch_media(url: String, referer: Option<String>) {
             origin.push('/');
             origin
         });
-    prefetch_media_inner(&url, &referer).await;
-    eprintln!("[prefetch] done: {}", url);
+    let hdr = hdr.filter(|value| !value.trim().is_empty());
+    let extra_headers = hdr
+        .as_deref()
+        .map(decode_extra_headers)
+        .unwrap_or_default();
+    let warmed =
+        prefetch_media_inner(&url, &referer, hdr.as_deref(), &extra_headers).await;
+    eprintln!("[prefetch] done: {url} (warmed={warmed})");
+    warmed
 }
 
-async fn fetch_text(url: &str, referer: &str) -> Option<(String, Url)> {
+async fn fetch_text(
+    url: &str,
+    referer: &str,
+    extra_headers: &[(String, String)],
+) -> Option<(String, Url)> {
     if !cfg!(test) && is_forbidden_target(url) {
         return None;
     }
     let resp = send_with_tls_fallback(|client| {
-        client
+        let mut request = client
             .request(Method::GET, url)
             .header("Referer", referer)
             .header("Origin", origin_of(referer))
             .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
+            .header("Accept-Encoding", "identity");
+        for (name, value) in extra_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request
     })
     .await
     .ok()?;
@@ -828,24 +938,33 @@ async fn fetch_text(url: &str, referer: &str) -> Option<(String, Url)> {
     Some((text, base))
 }
 
-async fn fetch_cached(url: &str, referer: &str) -> Option<CacheEntry> {
+async fn fetch_cached(
+    url: &str,
+    referer: &str,
+    hdr: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Option<CacheEntry> {
     if m3u8::looks_like_m3u8(url) {
         return None;
     }
     if !cfg!(test) && is_forbidden_target(url) {
         return None;
     }
-    let key = cache_key(url, referer, None, None);
+    let key = cache_key(url, referer, hdr, None);
     if let Some(entry) = cache_lookup(&key) {
         return Some(entry);
     }
     let resp = send_with_tls_fallback(|client| {
-        client
+        let mut request = client
             .request(Method::GET, url)
             .header("Referer", referer)
             .header("Origin", origin_of(referer))
             .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
+            .header("Accept-Encoding", "identity");
+        for (name, value) in extra_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        request
     })
     .await
     .ok()?;
@@ -896,9 +1015,53 @@ async fn fetch_cached(url: &str, referer: &str) -> Option<CacheEntry> {
     Some(entry)
 }
 
-async fn prefetch_media_inner(root: &str, referer: &str) {
-    let Some((text, base)) = fetch_text(root, referer).await else {
-        return;
+/// 预热直链文件的首个分块：起播时播放器通常先发 `bytes=0-1` 探测，命中分块缓存即可秒开
+async fn warm_first_block(
+    url: &str,
+    referer: &str,
+    hdr: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> bool {
+    if !cfg!(test) && is_forbidden_target(url) {
+        return false;
+    }
+    let stream = stream_key(url, referer, hdr);
+    if cache::meta_get(&stream).is_some() {
+        return true;
+    }
+    let Some((bytes, total, _, content_type)) = fetch_block(
+        &stream,
+        url,
+        referer,
+        &origin_of(referer),
+        extra_headers,
+        0,
+        None,
+    )
+    .await
+    else {
+        return false;
+    };
+    if total == 0 || total > BLOCK_MAX_FILE {
+        return false;
+    }
+    block_put(&stream, 0, bytes);
+    cache::meta_put(
+        &stream,
+        BlockMeta { total, accept_ranges: true, content_type, at: Instant::now() },
+    );
+    true
+}
+
+async fn prefetch_media_inner(
+    root: &str,
+    referer: &str,
+    hdr: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> bool {
+    let Some((text, base)) = fetch_text(root, referer, extra_headers).await else {
+        // 不是清单：按直链文件预热首块
+        return warm_first_block(root, referer, hdr, extra_headers).await;
     };
     let children = m3u8::collect_children(&text, &base);
     let mut playlists: Vec<m3u8::M3u8Child> = children
@@ -917,25 +1080,33 @@ async fn prefetch_media_inner(root: &str, referer: &str) {
     }
 
     if playlists.is_empty() {
-        warm_media_children(&text, &base, referer).await;
-        return;
+        return warm_media_children(&text, &base, referer, hdr, extra_headers).await > 0;
     }
 
     // 主清单：预取前两条线路的媒体清单
+    let mut warmed = 0;
     for child in playlists {
-        if let Some((text, base)) = fetch_text(&child.uri, referer).await {
-            warm_media_children(&text, &base, referer).await;
+        if let Some((text, base)) = fetch_text(&child.uri, referer, extra_headers).await {
+            warmed +=
+                warm_media_children(&text, &base, referer, hdr, extra_headers).await;
         }
     }
+    warmed > 0
 }
 
-async fn warm_media_children(text: &str, base: &Url, referer: &str) {
+async fn warm_media_children(
+    text: &str,
+    base: &Url,
+    referer: &str,
+    hdr: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> usize {
     let mut segments = 0;
     let mut warmed = 0;
     for child in m3u8::collect_children(text, base) {
         match child.kind {
             m3u8::M3u8Kind::Key | m3u8::M3u8Kind::Map => {
-                if fetch_cached(&child.uri, referer).await.is_some() {
+                if fetch_cached(&child.uri, referer, hdr, extra_headers).await.is_some() {
                     warmed += 1;
                 }
             }
@@ -944,7 +1115,7 @@ async fn warm_media_children(text: &str, base: &Url, referer: &str) {
                     continue;
                 }
                 segments += 1;
-                if fetch_cached(&child.uri, referer).await.is_some() {
+                if fetch_cached(&child.uri, referer, hdr, extra_headers).await.is_some() {
                     warmed += 1;
                 }
             }
@@ -952,25 +1123,251 @@ async fn warm_media_children(text: &str, base: &Url, referer: &str) {
         }
     }
     if warmed > 0 {
-        eprintln!("[prefetch] warmed {} resources", warmed);
+        eprintln!("[prefetch] warmed {warmed} resources");
+    }
+    warmed
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// 多线路竞速与缓存统计
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineSpec {
+    pub url: String,
+    #[serde(default)]
+    pub referer: String,
+    /// base64(JSON)，与代理地址的 hdr 参数一致
+    #[serde(default)]
+    pub hdr: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineRank {
+    /// 对应入参下标
+    pub index: usize,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub accept_ranges: bool,
+    pub size: u64,
+    pub host: String,
+    /// 探测得到的 HTTP 状态码（0 表示未拿到响应）
+    pub status: u16,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStats {
+    pub port: u16,
+    pub blocks: cache::CacheStats,
+    pub whole: cache::CacheStats,
+    pub hosts: Vec<HostSnapshot>,
+}
+
+/// 探测一条线路是否可用：HEAD 优先，退化为 Range 首字节 GET。
+async fn probe_line(spec: &LineSpec) -> race::ProbeResult {
+    if !cfg!(test) && is_forbidden_target(&spec.url) {
+        return race::ProbeResult::failed(0, 0);
+    }
+    let referer = if spec.referer.trim().is_empty() {
+        spec.url.clone()
+    } else {
+        spec.referer.clone()
+    };
+    let extra = spec
+        .hdr
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(decode_extra_headers)
+        .unwrap_or_default();
+    let origin = origin_of(&referer);
+    let started = Instant::now();
+    let attempt = |method: Method, range: Option<&str>| {
+        let url = spec.url.clone();
+        let referer = referer.clone();
+        let origin = origin.clone();
+        let extra = extra.clone();
+        let range = range.map(|value| value.to_string());
+        async move {
+            send_with_tls_fallback(move |client| {
+                let mut request = client
+                    .request(method.clone(), url.as_str())
+                    .header("Referer", referer.as_str())
+                    .header("Origin", origin.as_str())
+                    .header("Accept", "*/*")
+                    .header("Accept-Encoding", "identity");
+                if let Some(value) = range.as_deref() {
+                    request = request.header("Range", value);
+                }
+                for (name, value) in &extra {
+                    request = request.header(name.as_str(), value.as_str());
+                }
+                request
+            })
+            .await
+        }
+    };
+
+    let mut resp = match attempt(Method::HEAD, None).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            return race::ProbeResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                accept_ranges: false,
+                size: 0,
+                status: 0,
+            }
+        }
+    };
+    let mut status = resp.status().as_u16();
+    // 有些 CDN 不认 HEAD：退化为首字节 GET
+    if status >= 400 || status == 405 {
+        drop(resp);
+        match attempt(Method::GET, Some("bytes=0-1")).await {
+            Ok(next) => {
+                resp = next;
+                status = resp.status().as_u16();
+            }
+            Err(_) => {
+                return race::ProbeResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    accept_ranges: false,
+                    size: 0,
+                    status,
+                }
+            }
+        }
+    }
+    let accept_ranges = status == 206
+        || response_header(&resp, "accept-ranges")
+            .is_some_and(|value| value.eq_ignore_ascii_case("bytes"));
+    let size = parse_total_size(response_header(&resp, "content-range").as_deref())
+        .or_else(|| {
+            response_header(&resp, "content-length")
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let content_type = response_header(&resp, "content-type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // 返回 HTML/JSON 的多半是错误页，也算不可用
+    let looks_like_error_page = content_type.contains("text/html")
+        || content_type.contains("application/json");
+    let ok = matches!(status, 200 | 206) && !looks_like_error_page;
+    race::ProbeResult {
+        ok,
+        latency_ms: started.elapsed().as_millis() as u64,
+        accept_ranges,
+        size,
+        status,
     }
 }
+
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|value| value.to_string()))
+        .unwrap_or_default()
+}
+
+/// 并发探测多条线路，返回按可用性 + 延迟排序的下标顺序
+pub async fn race_lines(lines: Vec<LineSpec>) -> Vec<LineRank> {
+    if lines.len() < 2 {
+        return lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| LineRank {
+                index,
+                ok: true,
+                latency_ms: 0,
+                accept_ranges: false,
+                size: 0,
+                host: host_of(&line.url),
+                status: 0,
+            })
+            .collect();
+    }
+    let shared = Arc::new(lines);
+    let targets: Vec<(usize, String)> = shared
+        .iter()
+        .enumerate()
+        .map(|(index, line)| (index, host_of(&line.url)))
+        .collect();
+    let outcomes = race::race(targets, race::RACE_BUDGET, {
+        let owned = shared.clone();
+        move |index, _host| {
+            let captured = owned.clone();
+            async move {
+                let mut result = probe_line(&captured[index]).await;
+                // 探测耗时低于 1ms 时按 1ms 记录，避免 EWMA 被 0 拉平
+                result.latency_ms = result.latency_ms.max(1);
+                result
+            }
+        }
+    })
+    .await;
+    let order = race::rank_outcomes(&outcomes);
+    let by_index: HashMap<usize, &race::LineOutcome> =
+        outcomes.iter().map(|item| (item.index, item)).collect();
+    order
+        .into_iter()
+        .filter_map(|index| by_index.get(&index).copied())
+        .map(|item| LineRank {
+            index: item.index,
+            ok: item.is_usable(),
+            latency_ms: item.result.as_ref().map(|value| value.latency_ms).unwrap_or(0),
+            accept_ranges: item
+                .result
+                .as_ref()
+                .is_some_and(|value| value.accept_ranges),
+            size: item.result.as_ref().map(|value| value.size).unwrap_or(0),
+            host: item.host.clone(),
+            status: item.result.as_ref().map(|value| value.status).unwrap_or(0),
+        })
+        .collect()
+}
+
+pub fn stats() -> ProxyStats {
+    ProxyStats {
+        port: PROXY_PORT.get().copied().unwrap_or(0),
+        blocks: cache::block_stats(),
+        whole: cache::whole_stats(),
+        hosts: race::snapshot(),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// 启动一个 mock 上游，返回其 base 地址
-    async fn spawn_upstream() -> String {
+    /// `/big.mp4` 的单文件大小
+    const BIG_SIZE: usize = 600_000;
+
+    fn big_byte(at: usize) -> u8 {
+        (at % 251) as u8
+    }
+
+    /// 启动一个 mock 上游，返回（base 地址, 该实例的 `/big.mp4` 请求计数）
+    async fn spawn_upstream() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
         tokio::spawn(async move {
+            let hits = counted;
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
+                let hits = hits.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let Ok(n) = socket.read(&mut buf).await else {
@@ -984,36 +1381,100 @@ mod tests {
                         .unwrap_or("/")
                         .to_string();
                     let is_head = first_line.starts_with("HEAD ");
-                    let has_range = request.to_ascii_lowercase().contains("range: bytes=0-3");
-                    let response = match path.as_str() {
+                    let lower = request.to_ascii_lowercase();
+                    let range = lower
+                        .split("range: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .map(|value| value.trim().to_string());
+                    let has_range = range.is_some();
+                    // (响应头, 响应体)
+                    let (head, body): (String, Vec<u8>) = match path.as_str() {
                         "/index.m3u8" => {
-                            let body = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg.ts\n";
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                if is_head { "" } else { body }
+                            let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg.ts\n";
+                            let body = if is_head { Vec::new() } else { text.as_bytes().to_vec() };
+                            (
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                ),
+                                body,
                             )
                         }
-                        "/video.mp4" if has_range => {
-                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-3/100\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n0123".to_string()
+                        // 支持任意单区间 Range 的定长文件，用于分块缓存验收
+                        "/big.mp4" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let (start, end) = parse_range_spec(range.as_deref())
+                                .unwrap_or((0, BIG_SIZE - 1));
+                            let body: Vec<u8> = if is_head {
+                                Vec::new()
+                            } else {
+                                (start..=end).map(big_byte).collect()
+                            };
+                            let ranged = has_range && !is_head;
+                            let status = if ranged { "206 Partial Content" } else { "200 OK" };
+                            let content_range = if ranged {
+                                format!("Content-Range: bytes {start}-{end}/{BIG_SIZE}\r\n")
+                            } else {
+                                String::new()
+                            };
+                            // HEAD 只回头：声明整文件长度，探测阶段据此判断可用性
+                            let declared = if is_head { BIG_SIZE } else { body.len() };
+                            (
+                                format!(
+                                    "HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n{content_range}Content-Length: {declared}\r\nConnection: close\r\n\r\n"
+                                ),
+                                body,
+                            )
                         }
+                        "/video.mp4" if range.as_deref() == Some("bytes=0-3") => (
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-3/100\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                                .to_string(),
+                            b"0123".to_vec(),
+                        ),
                         "/video.mp4" => {
-                            let body = if is_head { String::new() } else { "x".repeat(100) };
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 100\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n{}",
-                                body
+                            let body = if is_head { Vec::new() } else { vec![b'x'; 100] };
+                            let declared = if is_head { 100 } else { body.len() };
+                            (
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {declared}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                ),
+                                body,
                             )
                         }
-                        _ => {
+                        _ => (
                             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                .to_string()
-                        }
+                                .to_string(),
+                            Vec::new(),
+                        ),
                     };
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    if !body.is_empty() {
+                        let _ = socket.write_all(&body).await;
+                    }
                 });
             }
         });
-        format!("http://{}", addr)
+        (format!("http://{}", addr), hits)
+    }
+
+    /// 解析 `bytes=A-B` / `bytes=A-` 形式的单区间（按 BIG_SIZE 收敛）
+    fn parse_range_spec(spec: Option<&str>) -> Option<(usize, usize)> {
+        let spec = spec?.strip_prefix("bytes=")?;
+        if spec.contains(',') {
+            return None;
+        }
+        let (first, last) = spec.split_once('-')?;
+        let start = first.parse::<usize>().ok()?;
+        if start >= BIG_SIZE {
+            return None;
+        }
+        let end = if last.is_empty() {
+            BIG_SIZE - 1
+        } else {
+            last.parse::<usize>().ok()?.min(BIG_SIZE - 1)
+        };
+        (end >= start).then_some((start, end))
     }
 
     async fn ensure_proxy() -> (u16, String) {
@@ -1073,7 +1534,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_missing_or_wrong_token() {
         let (port, token) = ensure_proxy().await;
-        let upstream = spawn_upstream().await;
+        let (upstream, _) = spawn_upstream().await;
         let target = format!("{upstream}/video.mp4");
         let client = test_client();
 
@@ -1103,7 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn forwards_range_head_and_rewrites_m3u8() {
         let (port, token) = ensure_proxy().await;
-        let upstream = spawn_upstream().await;
+        let (upstream, _) = spawn_upstream().await;
         let client = test_client();
 
         // Range 请求透传 206 / Content-Range / 响应体
@@ -1148,5 +1609,91 @@ mod tests {
         assert!(body.contains("tok="), "改写后的地址缺少 token: {body}");
         assert!(body.contains("seg.ts"), "分片地址缺失: {body}");
         assert!(body.contains("key.bin"), "KEY 地址缺失: {body}");
+    }
+
+    /// 首个 Range 触发对齐分块回源；同文件后续区间直接由块缓存拼装，不再回源
+    #[tokio::test]
+    async fn serves_followup_ranges_from_block_cache() {
+        let (port, token) = ensure_proxy().await;
+        let (upstream, hits) = spawn_upstream().await;
+        let client = test_client();
+        let url = proxy_request_url(port, &format!("{upstream}/big.mp4"), Some(&token));
+        let before = hits.load(Ordering::SeqCst);
+
+        // 起播时播放器的探测请求：只取 2 字节，但代理按 512KB 对齐回源
+        let resp = client
+            .get(&url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(
+            resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 0-1/600000")
+        );
+        let first = resp.bytes().await.unwrap();
+        assert_eq!(first.as_ref(), &[big_byte(0), big_byte(1)]);
+        assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+
+        // 拖动到同一块内的另一区间：零回源
+        let resp = client
+            .get(&url)
+            .header("Range", "bytes=1000-1999")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.len(), 1000);
+        assert_eq!(body.first(), Some(&big_byte(1000)));
+        assert_eq!(body.last(), Some(&big_byte(1999)));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 1,
+            "已缓存的分块不应回源"
+        );
+
+        // 跨块边界：补齐缺失块后同样按 206 返回正确内容
+        let resp = client
+            .get(&url)
+            .header("Range", "bytes=524287-524288")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        let tail = resp.bytes().await.unwrap();
+        assert_eq!(tail.as_ref(), &[big_byte(524287), big_byte(524288)]);
+    }
+
+    /// 竞速：可用线路排在前面，并带回探测到的长度与状态
+    #[tokio::test]
+    async fn races_media_lines_and_ranks_by_usability() {
+        let (upstream, _) = spawn_upstream().await;
+        let lines = vec![
+            LineSpec {
+                url: format!("{upstream}/missing.mp4"),
+                referer: String::new(),
+                hdr: None,
+            },
+            LineSpec {
+                url: format!("{upstream}/big.mp4"),
+                referer: String::new(),
+                hdr: None,
+            },
+        ];
+        let ranks = race_lines(lines).await;
+        assert_eq!(ranks.len(), 2);
+        assert_eq!(ranks[0].index, 1, "可用线路应排在失效线路之前");
+        assert!(ranks[0].ok);
+        assert_eq!(ranks[0].size, BIG_SIZE as u64);
+        assert!(ranks[0].accept_ranges);
+        assert!(!ranks[1].ok);
+        assert_eq!(ranks[1].status, 404);
+
+        // 统计接口能读到端口与主机记录（分块缓存由别的用例填充，这里不假设其状态）
+        let stats = stats();
+        assert!(stats.port > 0);
+        assert!(!stats.hosts.is_empty());
     }
 }

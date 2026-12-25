@@ -722,6 +722,10 @@ select option {
   background: rgba(99, 102, 241, 0.26);
   color: #e0e7ff;
 }
+.fm-player-tool-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 
 .fm-player-popover {
   background: rgba(18, 18, 26, 0.94);

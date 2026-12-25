@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
-import { playbackLinePlan, prefetchMedia } from "../lib/api";
+import { playbackLinePlan, prefetchMedia, raceMediaLines } from "../lib/api";
 import type { VideoDetail, EpisodeItem, VideoItem } from "../types";
 import { cleanEpisodeLabel, findEpisodeIndex, formatClock, getSourceDisplayName } from "../lib/utils";
 import {
@@ -22,6 +22,7 @@ import {
 } from "../lib/store";
 import { ProxiedImg } from "./ProxiedImg";
 import { toast } from "./Toast";
+import { diag } from "../lib/diag";
 
 interface Props {
   detail: VideoDetail;
@@ -80,6 +81,12 @@ export function DetailView({
   const [playKey, setPlayKey] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const prefetchedRef = useRef<Set<string>>(new Set());
+  // 预取失败退避：坏节点不要每集都撞一次
+  const prefetchFailedAtRef = useRef<Map<string, number>>(new Map());
+  const PREFETCH_RETRY_MS = 15_000;
+  // 竞速得到的线路顺序（下标即分组序号），失败换线时优先按它选
+  const lineOrderRef = useRef<number[]>([]);
+  const raceKeyRef = useRef("");
   // 自动换线路：记录本集已经失败过的分组，避免来回兜圈子
   const triedGroupsRef = useRef<Set<number>>(new Set());
   const fallingBackRef = useRef(false);
@@ -110,6 +117,9 @@ export function DetailView({
   const [keepAwake, setKeepAwake] = useState(true);
   const [lightsOff, setLightsOff] = useState(false);
   const [enhanceOpen, setEnhanceOpen] = useState(false);
+  const [raceLines, setRaceLines] = useState(
+    () => getSetting("race_lines", "1") !== "0",
+  );
 
   useEffect(() => {
     setPictureMode(
@@ -120,6 +130,7 @@ export function DetailView({
       Number.isFinite(strength) ? Math.max(0, Math.min(100, strength)) : 0,
     );
     setKeepAwake(getSetting("keep_awake", "1") !== "0");
+    setRaceLines(getSetting("race_lines", "1") !== "0");
   }, [detail.title]);
 
   const cyclePictureMode = () => {
@@ -139,6 +150,62 @@ export function DetailView({
     setKeepAwake(next);
     setSetting("keep_awake", next ? "1" : "0");
   };
+
+  const toggleRaceLines = () => {
+    const next = !raceLines;
+    setRaceLines(next);
+    setSetting("race_lines", next ? "1" : "0");
+    if (!next) lineOrderRef.current = [];
+  };
+
+  /** 同一集在各分组（线路）下的地址，用于后台竞速 */
+  const candidateLines = (): { url: string; referer?: string }[] => {
+    const label = playingLabel;
+    if (!label) return [];
+    return groups.map((group) => {
+      const index = findEpisodeIndex(group.episodes, label);
+      const episode = index >= 0 ? group.episodes[index] : group.episodes[0];
+      const url = episode?.url ?? "";
+      if (!url || url.startsWith("park://")) return { url: "" };
+      let referer: string | undefined;
+      try {
+        referer = new URL(url).origin + "/";
+      } catch {
+        referer = undefined;
+      }
+      return { url, referer };
+    });
+  };
+
+  // 起播后后台竞速：不阻塞当前播放，只为「换线路」给出更快的顺序
+  useEffect(() => {
+    if (!raceLines || groups.length < 2 || !playingLabel) return;
+    if (!playing) return;
+    const lines = candidateLines().filter((line) => line.url);
+    if (lines.length < 2) return;
+    const key = `${activeItem.id}::${playingLabel}::${groups.length}`;
+    if (raceKeyRef.current === key) return;
+    raceKeyRef.current = key;
+    let cancelled = false;
+    void raceMediaLines(lines).then((ranks) => {
+      if (cancelled || ranks.length === 0) return;
+      const order = ranks.filter((rank) => rank.ok).map((rank) => rank.index);
+      if (order.length > 0) {
+        lineOrderRef.current = order;
+        const fastest = order[0];
+        if (fastest !== undefined && fastest !== activeGroup) {
+          diag(
+            "race",
+            `本集最快线路为「${getSourceDisplayName(groups[fastest]?.source_name ?? "")}」`,
+          );
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [raceLines, playingLabel, groups.length, playing, activeGroup]);
 
   useEffect(() => {
     setResumeSeconds(playingLabel ? getProgress(detail.title, playingLabel) : 0);
@@ -199,8 +266,10 @@ export function DetailView({
   const handlePlay = (url: string, label: string) => {
     // 手动选集 / 立即播放下一集：取消待执行的倒计时
     clearUpNext();
-    // 用户主动选集 → 这一集的每条线路都重新给一次机会
+    // 用户主动选集 → 这一集的每条线路都重新给一次机会，竞速结果也重新算
     triedGroupsRef.current = new Set();
+    raceKeyRef.current = "";
+    lineOrderRef.current = [];
     setPlayingLabel(label);
     setPlayKey((k) => k + 1);
     onPlay(url, label);
@@ -281,6 +350,7 @@ export function DetailView({
         groups.length,
         Array.from(triedGroupsRef.current),
         failure ?? null,
+        lineOrderRef.current,
       );
       index = plan.index;
     } catch {
@@ -342,6 +412,8 @@ export function DetailView({
       if (!target) return;
       e.preventDefault();
       triedGroupsRef.current = new Set();
+      raceKeyRef.current = "";
+      lineOrderRef.current = [];
       setPlayingLabel(target.label);
       setPlayKey((k) => k + 1);
       onPlay(target.url, target.label);
@@ -351,28 +423,32 @@ export function DetailView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 当前集开始后，后台预热下一集清单与首批分片
+  // 当前集开始后，后台预热下一集清单与首批分片（失败 15 秒内不重试同一个地址）
   useEffect(() => {
     if (!playingLabel || episodes.length === 0) return;
     const index = episodes.findIndex((episode) => episode.label === playingLabel);
     const next = index >= 0 ? episodes[index + 1] : undefined;
     // 插件源的播放地址需按集解析，交给播放时按需获取，不做列表预取
     if (!next?.url || next.url.startsWith("park://")) return;
-    if (
-      next.url === playing ||
-      prefetchedRef.current.has(next.url)
-    ) {
-      return;
-    }
-    prefetchedRef.current.add(next.url);
+    if (next.url === playing || prefetchedRef.current.has(next.url)) return;
+    const failedAt = prefetchFailedAtRef.current.get(next.url);
+    if (failedAt && Date.now() - failedAt < PREFETCH_RETRY_MS) return;
     let referer: string | undefined;
     try {
       referer = new URL(next.url).origin + "/";
     } catch {
       referer = undefined;
     }
-    void prefetchMedia(next.url, referer);
-  }, [episodes, playingLabel, playing]);
+    void prefetchMedia(next.url, referer, videoHeaders).then((warmed) => {
+      if (warmed) {
+        prefetchedRef.current.add(next.url);
+        prefetchFailedAtRef.current.delete(next.url);
+        return;
+      }
+      prefetchFailedAtRef.current.set(next.url, Date.now());
+      diag("prefetch", `下一集预热失败，${PREFETCH_RETRY_MS / 1000}s 内不再重试`);
+    });
+  }, [episodes, playingLabel, playing, videoHeaders]);
 
   const handleSourceChange = (index: number) => {
     clearUpNext();
@@ -497,6 +573,22 @@ export function DetailView({
                     </div>
                   )}
                 </div>
+                <button
+                  type="button"
+                  className="fm-player-tool-btn"
+                  aria-pressed={raceLines}
+                  onClick={toggleRaceLines}
+                  disabled={groups.length < 2}
+                  title={
+                    groups.length < 2
+                      ? "本剧只有一条线路，无需竞速"
+                      : raceLines
+                        ? "起播后并发探测各线路，失败时优先切到最快的可用线路"
+                        : "已关闭多线路竞速，失败时按列表顺序换线"
+                  }
+                >
+                  竞速
+                </button>
                 <button
                   type="button"
                   className="fm-player-tool-btn"
