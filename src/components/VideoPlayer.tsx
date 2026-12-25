@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import Artplayer from "artplayer";
 import type { Option } from "artplayer";
 import artplayerPluginDanmuku, { type Danmu } from "artplayer-plugin-danmuku";
@@ -8,11 +8,17 @@ import {
   buildProxyUrl,
   checkProxyMode,
   getProxyInfo,
+  setKeepAwake,
   type ProxyInfo,
 } from "../lib/api";
 import { claimTvFocus, isTvMode } from "../lib/tv";
 import { clearProgress, getProgress, setProgress } from "../lib/store";
 import { diag, exportDiagnostics, safeUrl } from "../lib/diag";
+import {
+  sharpenKernel,
+  type PictureMode,
+  type PlayerFailureKind,
+} from "../lib/playerDisplay";
 
 interface Props {
   url: string;
@@ -22,10 +28,16 @@ interface Props {
   playKey?: number;
   /** 需要注入到代理请求的额外头（如 CDN 鉴权） */
   extraHeaders?: Record<string, string>;
+  /** 画面铺放模式（由父组件按剧记忆后传入） */
+  pictureMode?: PictureMode;
+  /** 锐化强度 0–100（只影响播放画面，不改动源文件） */
+  sharpen?: number;
+  /** 播放时阻止系统休眠 */
+  keepAwake?: boolean;
   /** 播完回调：用于自动连播下一集 */
   onEnded?: () => void;
-  /** 播放失败（含首帧超时）：上层据此自动换线路 / 换源 */
-  onError?: () => void;
+  /** 播放失败（含首帧超时 / 解码黑屏）：上报失败类型，由上层决定换线路 / 换源 */
+  onError?: (reason: PlayerFailureKind) => void;
   /** 用户手动点「重新播放」：上层可重置自动换源的尝试记录 */
   onRetry?: () => void;
 }
@@ -79,10 +91,16 @@ export function VideoPlayer({
   episodeLabel,
   playKey,
   extraHeaders,
+  pictureMode = "fit",
+  sharpen = 0,
+  keepAwake = false,
   onEnded,
   onError,
   onRetry,
 }: Props) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const rawFilterId = useId();
+  const sharpenFilterId = `fm-sharpen-${rawFilterId.replace(/:/g, "")}`;
   const containerRef = useRef<HTMLDivElement>(null);
   const artRef = useRef<Artplayer | null>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -117,6 +135,8 @@ export function VideoPlayer({
   const [hasError, setHasError] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [diagPath, setDiagPath] = useState("");
+  // Artplayer 就绪计数：用于重新应用画面模式 / 挂载氛围画布
+  const [playerReady, setPlayerReady] = useState(0);
 
   const usingHlsRef = useRef(false);
   const nativeFallbackRef = useRef(false);
@@ -139,6 +159,22 @@ export function VideoPlayer({
   const lastObservedRef = useRef({ time: 0, readyState: 0 });
   const stallTicksRef = useRef(0);
   const recoverTriedRef = useRef(false);
+  // 起播后的解码健康检查（有声黑屏 / 无渲染帧）
+  const decodeCheckTimerRef = useRef(0);
+  const decodeCheckFiredRef = useRef(false);
+  const decodeCheckRef = useRef<(() => void) | null>(null);
+  // 切源起止时间：用于阶段耗时诊断
+  const switchStartedAtRef = useRef(0);
+  // 画面模式 / 锐化 / 防休眠：用 ref 传给事件回调，避免重建播放器
+  const pictureModeRef = useRef(pictureMode);
+  pictureModeRef.current = pictureMode;
+  const sharpenRef = useRef(sharpen);
+  sharpenRef.current = sharpen;
+  const keepAwakeRef = useRef(keepAwake);
+  keepAwakeRef.current = keepAwake;
+  const isPlayingRef = useRef(false);
+  const keepAwakeEngagedRef = useRef(false);
+  const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
 
   // 窗口全屏状态（Tauri 窗口全屏，而非浏览器 Fullscreen API）
   const isFullscreenRef = useRef(false);
@@ -230,14 +266,210 @@ export function VideoPlayer({
    * 上报不可恢复的播放失败：同一地址只报一次，
    * 由上层决定「换线路 → 换源」，全部失败时保留错误遮罩供手动重试。
    */
-  const reportError = useCallback(() => {
+  const reportError = useCallback((reason: PlayerFailureKind = "unknown") => {
     if (disposedRef.current || errorFiredRef.current) return;
     errorFiredRef.current = true;
     window.clearTimeout(stallTimerRef.current);
-    diag("player", `reportError: line/source fallback (url=${safeUrl(currentSrcRef.current)})`);
+    window.clearTimeout(decodeCheckTimerRef.current);
+    const elapsed = switchStartedAtRef.current
+      ? Math.round(performance.now() - switchStartedAtRef.current)
+      : 0;
+    diag(
+      "player",
+      `reportError(${reason}): line/source fallback elapsed=${elapsed}ms url=${safeUrl(
+        currentSrcRef.current,
+      )}`,
+    );
     setHasError(true);
-    onErrorRef.current?.();
+    onErrorRef.current?.(reason);
   }, []);
+
+  /** 播放期间防休眠：桌面端系统级 + 浏览器 Wake Lock 兜底 */
+  const engageKeepAwake = useCallback((on: boolean) => {
+    if (!keepAwakeRef.current) {
+      if (!keepAwakeEngagedRef.current) return;
+      keepAwakeEngagedRef.current = false;
+      void setKeepAwake(false);
+      const lock = wakeLockRef.current;
+      wakeLockRef.current = null;
+      try {
+        void lock?.release?.();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (on === keepAwakeEngagedRef.current) return;
+    keepAwakeEngagedRef.current = on;
+    void setKeepAwake(on);
+    if (on) {
+      const nav = navigator as Navigator & {
+        wakeLock?: {
+          request: (type: "screen") => Promise<{ release?: () => Promise<void> }>;
+        };
+      };
+      Promise.resolve(nav.wakeLock?.request("screen"))
+        .then((lock) => {
+          wakeLockRef.current = lock ?? null;
+        })
+        .catch(() => undefined);
+    } else {
+      const lock = wakeLockRef.current;
+      wakeLockRef.current = null;
+      try {
+        void lock?.release?.();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (keepAwake && isPlayingRef.current) engageKeepAwake(true);
+    else engageKeepAwake(false);
+  }, [keepAwake, engageKeepAwake]);
+
+  useEffect(() => () => engageKeepAwake(false), [engageKeepAwake]);
+
+  /** 把铺放模式与锐化应用到当前 video 元素（只影响显示） */
+  const applyPresentation = useCallback(() => {
+    const art = artRef.current;
+    const video = art?.video as HTMLVideoElement | undefined;
+    if (!video) return;
+    const mode = pictureModeRef.current;
+    video.style.objectFit =
+      mode === "cover" ? "cover" : mode === "stretch" ? "fill" : "contain";
+    video.style.objectPosition = "center";
+    let scale = 1;
+    if (mode === "width") {
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      const container = containerRef.current;
+      const cw = container?.clientWidth || video.clientWidth || 0;
+      const ch = container?.clientHeight || video.clientHeight || 0;
+      if (vw > 0 && vh > 0 && cw > 0 && ch > 0) {
+        const containerAspect = cw / ch;
+        const videoAspect = vw / vh;
+        if (containerAspect > videoAspect) scale = containerAspect / videoAspect;
+      }
+    }
+    video.style.transform = scale > 1.001 ? `scale(${scale})` : "";
+    video.style.transformOrigin = "center center";
+    const strength = sharpenRef.current;
+    video.style.filter =
+      Number.isFinite(strength) && strength > 0 ? `url(#${sharpenFilterId})` : "";
+  }, [sharpenFilterId]);
+  const applyPresentationRef = useRef(applyPresentation);
+  applyPresentationRef.current = applyPresentation;
+
+  // 画面模式 / 锐化变化或播放器就绪后重新应用；宽高变化时重算「保持宽度」缩放
+  useEffect(() => {
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    applyPresentation();
+    if (!video) return;
+    const onMeta = () => applyPresentation();
+    video.addEventListener("loadedmetadata", onMeta);
+    video.addEventListener("resize", onMeta);
+    const container = containerRef.current;
+    let observer: ResizeObserver | undefined;
+    if (container && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(onMeta);
+      observer.observe(container);
+    }
+    return () => {
+      video.removeEventListener("loadedmetadata", onMeta);
+      video.removeEventListener("resize", onMeta);
+      observer?.disconnect();
+    };
+  }, [pictureMode, sharpen, playerReady, applyPresentation]);
+
+  // 氛围铺满：在视频下方绘制一层低分辨率模糊背景（只影响画面，不改动源文件）
+  useEffect(() => {
+    if (pictureMode !== "ambient" || !playerReady) return;
+    const art = artRef.current;
+    const video = art?.video as HTMLVideoElement | undefined;
+    const container = containerRef.current;
+    if (!video || !container) return;
+    const canvas = document.createElement("canvas");
+    canvas.className = "fm-ambient-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    container.insertBefore(canvas, container.firstChild);
+    const ctx = canvas.getContext("2d", { alpha: false });
+    let stopped = false;
+    let frameHandle: number | null = null;
+    let timer = 0;
+    const cancelFrame = () => {
+      window.clearTimeout(timer);
+      if (frameHandle !== null) {
+        const withFrameCallback = video as HTMLVideoElement & {
+          cancelVideoFrameCallback?: (handle: number) => void;
+        };
+        withFrameCallback.cancelVideoFrameCallback?.(frameHandle);
+        frameHandle = null;
+      }
+    };
+    const draw = () => {
+      if (stopped || !ctx || video.readyState < 2 || video.videoWidth === 0) return;
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      if (!cw || !ch) return;
+      const width = 256;
+      const height = Math.max(64, Math.round((width * ch) / cw));
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      try {
+        ctx.drawImage(video, 0, 0, width, height);
+      } catch (error) {
+        // 跨域画面无法绘制到画布：移除背景，主画面保持适应模式
+        stopped = true;
+        canvas.remove();
+        diag(
+          "player",
+          `ambient fallback: ${error instanceof Error ? error.message : "canvas blocked"}`,
+        );
+      }
+    };
+    const tick = () => {
+      if (stopped || frameHandle !== null || document.hidden) return;
+      if (video.paused || video.ended) return;
+      draw();
+      if (stopped) return;
+      const withFrameCallback = video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      };
+      if (typeof withFrameCallback.requestVideoFrameCallback === "function") {
+        frameHandle = withFrameCallback.requestVideoFrameCallback(() => {
+          frameHandle = null;
+          tick();
+        });
+      } else {
+        timer = window.setTimeout(tick, 200);
+      }
+    };
+    const onPlay = () => {
+      draw();
+      tick();
+    };
+    const onPause = () => cancelFrame();
+    const onSeek = () => draw();
+    video.addEventListener("play", onPlay);
+    video.addEventListener("pause", onPause);
+    video.addEventListener("seeked", onSeek);
+    video.addEventListener("loadeddata", onSeek);
+    draw();
+    if (!video.paused && !video.ended) tick();
+    return () => {
+      stopped = true;
+      cancelFrame();
+      video.removeEventListener("play", onPlay);
+      video.removeEventListener("pause", onPause);
+      video.removeEventListener("seeked", onSeek);
+      video.removeEventListener("loadeddata", onSeek);
+      canvas.remove();
+    };
+  }, [pictureMode, playerReady, url]);
 
   /** 原生 / 普通 MP4 播放：保留 Range 由代理负责 */
   const playDirect = useCallback(
@@ -334,7 +566,7 @@ export function VideoPlayer({
           diag("player", "hls.js unsupported, use native HLS");
           playDirect(video, src, autoplay, resumeAt);
         } else {
-          setHasError(true);
+          reportError("decode");
         }
         return;
       }
@@ -373,6 +605,7 @@ export function VideoPlayer({
           video.currentTime = target;
         }
         if (autoplayRef.current) void video.play().catch(() => undefined);
+        decodeCheckRef.current?.();
       });
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
@@ -384,6 +617,14 @@ export function VideoPlayer({
             data.url ?? src,
           )}`,
         );
+        const typeText = String(data.type).toLowerCase();
+        const failure: PlayerFailureKind = typeText.includes("network")
+          ? "network"
+          : typeText.includes("media")
+            ? "decode"
+            : typeText.includes("key")
+              ? "media"
+              : "unknown";
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
         usingHlsRef.current = false;
@@ -403,7 +644,7 @@ export function VideoPlayer({
             getProgress(target.title, target.episode),
           );
         } else {
-          reportError();
+          reportError(failure);
         }
       });
 
@@ -502,18 +743,97 @@ export function VideoPlayer({
         if (plugin) danmukuRef.current = plugin;
         // TV 模式：进入详情即由播放器接管遥控器，方向键直接快进快退
         if (isTvMode()) claimPlayerFocus();
+        applyPresentationRef.current();
+        setPlayerReady((n) => n + 1);
       });
 
       // 出画即认定本线路可用，撤销首帧看门狗
       const markAlive = () => {
         if (!firstFrameRef.current) {
           const video = art.video as HTMLVideoElement;
-          diag("player", `first frame rendered t=${video.currentTime.toFixed(1)}`);
+          const elapsed = switchStartedAtRef.current
+            ? Math.round(performance.now() - switchStartedAtRef.current)
+            : 0;
+          diag(
+            "player",
+            `first frame rendered t=${video.currentTime.toFixed(1)} in ${elapsed}ms`,
+          );
+          switchStartedAtRef.current = 0;
         }
         firstFrameRef.current = true;
         window.clearTimeout(stallTimerRef.current);
       };
-      art.on("video:playing", markAlive);
+
+      // 起播后 2.6s 检查是否「有声黑屏」或始终没有渲染帧
+      const scheduleDecodeCheck = () => {
+        window.clearTimeout(decodeCheckTimerRef.current);
+        if (decodeCheckFiredRef.current) return;
+        decodeCheckTimerRef.current = window.setTimeout(() => {
+          const currentArt = artRef.current;
+          const video = currentArt?.video as HTMLVideoElement | undefined;
+          if (
+            disposedRef.current ||
+            !currentArt ||
+            !video ||
+            decodeCheckFiredRef.current ||
+            video.paused ||
+            video.seeking ||
+            video.ended
+          ) {
+            return;
+          }
+          const noDims = video.videoWidth === 0 && video.currentTime > 0.3;
+          let frames: number | null = null;
+          let noFrames = false;
+          try {
+            const quality = video.getVideoPlaybackQuality?.();
+            if (quality && typeof quality.totalVideoFrames === "number") {
+              frames = quality.totalVideoFrames;
+              noFrames =
+                video.currentTime > 1.5 &&
+                video.readyState >= 2 &&
+                frames === 0;
+            }
+          } catch {
+            /* 部分 WebView 无该 API */
+          }
+          if (!noDims && !noFrames) return;
+          decodeCheckFiredRef.current = true;
+          diag(
+            "watchdog",
+            `decode check failed dims=${video.videoWidth}x${video.videoHeight} frames=${
+              frames === null ? "n/a" : frames
+            } t=${video.currentTime.toFixed(1)}`,
+          );
+          if (
+            !usingHlsRef.current &&
+            !hlsFallbackRef.current &&
+            Hls.isSupported() &&
+            isM3u8(currentSrcRef.current)
+          ) {
+            hlsFallbackRef.current = true;
+            diag("player", "ladder: native HLS -> hls.js (decode check)");
+            const target = activeProgressTargetRef.current;
+            attachHls(
+              video,
+              currentSrcRef.current,
+              currentArt,
+              true,
+              getProgress(target.title, target.episode),
+            );
+            return;
+          }
+          reportError("decode");
+        }, 2600);
+      };
+      decodeCheckRef.current = scheduleDecodeCheck;
+
+      art.on("video:playing", () => {
+        markAlive();
+        isPlayingRef.current = true;
+        engageKeepAwake(true);
+        scheduleDecodeCheck();
+      });
       art.on("video:canplay", markAlive);
       art.on("video:waiting", () => diag("player", "video waiting (buffering)"));
       art.on("video:stalled", () => diag("player", "video stalled event"));
@@ -566,10 +886,16 @@ export function VideoPlayer({
         .catch(() => undefined);
 
       // ── 播放/暂停只保存进度，不再清空缓冲、不再 mute 音频 ──
-      art.on("pause", () => saveProgress(true));
+      art.on("pause", () => {
+        saveProgress(true);
+        isPlayingRef.current = false;
+        if (!switchingRef.current) engageKeepAwake(false);
+      });
       art.on("video:timeupdate", () => saveProgress());
       art.on("video:ended", () => {
         if (switchingRef.current) return;
+        isPlayingRef.current = false;
+        engageKeepAwake(false);
         const target = activeProgressTargetRef.current;
         clearProgress(target.title, target.episode);
         diag("player", `ended ep="${target.episode}"`);
@@ -581,9 +907,10 @@ export function VideoPlayer({
       art.on("video:error", () => {
         if (disposedRef.current) return;
         const video = art.video as HTMLVideoElement;
+        const errorCode = video.error?.code ?? 0;
         diag(
           "player",
-          `video error code=${video.error?.code ?? 0} message="${
+          `video error code=${errorCode} message="${
             video.error?.message ?? ""
           }"`,
         );
@@ -605,10 +932,12 @@ export function VideoPlayer({
           );
           return;
         }
-        reportError();
+        const failure: PlayerFailureKind =
+          errorCode === 2 ? "network" : errorCode === 3 || errorCode === 4 ? "decode" : "media";
+        reportError(failure);
       });
     },
-    [attachHls, reportError, saveProgress, toggleWindowFullscreen],
+    [attachHls, engageKeepAwake, reportError, saveProgress, toggleWindowFullscreen],
   );
 
   // ── 换源：只更新同一个播放器 ──
@@ -643,13 +972,17 @@ export function VideoPlayer({
     errorFiredRef.current = false;
     stallTicksRef.current = 0;
     recoverTriedRef.current = false;
+    decodeCheckFiredRef.current = false;
+    isPlayingRef.current = false;
+    switchStartedAtRef.current = performance.now();
     lastObservedRef.current = { time: 0, readyState: 0 };
     window.clearTimeout(stallTimerRef.current);
+    window.clearTimeout(decodeCheckTimerRef.current);
     stallTimerRef.current = window.setTimeout(() => {
       if (disposedRef.current || firstFrameRef.current) return;
       console.warn("[player] 首帧超时，交给上层自动换线路/换源");
       diag("watchdog", `first-frame timeout (${STALL_TIMEOUT_MS}ms)`);
-      reportError();
+      reportError("timeout");
     }, STALL_TIMEOUT_MS);
 
     const art = artRef.current;
@@ -685,6 +1018,8 @@ export function VideoPlayer({
     } catch {
       /* ignore */
     }
+    // 同一播放器复用（hls.js 换清单）时 playing 事件不会再次触发，这里补一次解码检查
+    decodeCheckRef.current?.();
     window.setTimeout(() => {
       try {
         danmukuRef.current?.load?.();
@@ -771,7 +1106,7 @@ export function VideoPlayer({
           "watchdog",
           `stall persists t=${video.currentTime.toFixed(1)}, fallback`,
         );
-        reportError();
+        reportError("timeout");
       }
     }, 3000);
     return () => window.clearInterval(timer);
@@ -792,6 +1127,9 @@ export function VideoPlayer({
     return () => {
       disposedRef.current = true;
       window.clearTimeout(stallTimerRef.current);
+      window.clearTimeout(decodeCheckTimerRef.current);
+      isPlayingRef.current = false;
+      decodeCheckRef.current = null;
       switchingRef.current = false;
       unlistenResizeRef.current?.();
       unlistenResizeRef.current = null;
@@ -826,8 +1164,10 @@ export function VideoPlayer({
 
   return (
     <div
-      className="relative h-full w-full"
+      ref={rootRef}
+      className="fm-player relative h-full w-full"
       data-tv-player="1"
+      data-picture-mode={pictureMode}
       tabIndex={0}
       onMouseDown={(event) => event.currentTarget.focus()}
       onFocus={() => setArtFocus(true)}
@@ -840,6 +1180,27 @@ export function VideoPlayer({
         artRef.current?.toggle();
       }}
     >
+      <svg className="fm-sharpen-defs" aria-hidden="true" focusable="false">
+        <defs>
+          <filter
+            id={sharpenFilterId}
+            x="0"
+            y="0"
+            width="100%"
+            height="100%"
+            colorInterpolationFilters="sRGB"
+          >
+            <feConvolveMatrix
+              order="3"
+              kernelMatrix={sharpenKernel(sharpen).join(" ")}
+              divisor="1"
+              bias="0"
+              edgeMode="duplicate"
+              preserveAlpha="true"
+            />
+          </filter>
+        </defs>
+      </svg>
       {tunWarning && (
         <div
           className="absolute left-0 right-0 top-0 z-50 flex items-center gap-3 px-4 py-2 text-[12px]"

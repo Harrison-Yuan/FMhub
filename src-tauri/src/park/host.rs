@@ -202,8 +202,15 @@ impl Capabilities for ParkHost {
         match operation {
             "request" => self.request(&args, call),
             "persist" => {
+                // 运行时传入的是插件 data 快照；按初始 state 结构包装后落库，
+                // 下次启动时 persisted_state() 的 data/settings 结构才完整。
                 if let Some(data) = args.get("data") {
-                    fm_core::storage::park_state_set(&self.owner, &data.to_string());
+                    let settings = fm_core::storage::park_state_get(&self.owner)
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|value| value.get("settings").cloned())
+                        .unwrap_or_else(|| json!({}));
+                    let wrapped = json!({ "data": data, "settings": settings });
+                    fm_core::storage::park_state_set(&self.owner, &wrapped.to_string());
                 }
                 Ok(Value::Null)
             }

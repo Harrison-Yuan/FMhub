@@ -37,14 +37,18 @@ struct PluginDef {
     key: &'static str,
     name: &'static str,
     script: &'static str,
+    /// 站点必须经代理/VPN 才能访问（未检测到代理时不展示）；
+    /// 红果官网等可直连的源设为 false，无代理也能进入「短剧」频道。
+    requires_proxy: bool,
 }
 
-/// 已接入的 4 个 AI 短剧站（来自 Hentai-Park / assets/sources）。
+/// 已接入的短剧源：4 个 AI 短剧站（来自 Hentai-Park / assets/sources）+ 红果官网公开源。
 const PLUGINS: &[PluginDef] = &[
-    PluginDef { key: "huangdou", name: "黄豆短剧", script: include_str!("../../park-sources/huangdou.js") },
-    PluginDef { key: "drama91", name: "91短剧", script: include_str!("../../park-sources/drama91.js") },
-    PluginDef { key: "huangguo", name: "黄果短剧", script: include_str!("../../park-sources/huangguo.js") },
-    PluginDef { key: "rouvideo-drama", name: "肉视频短剧", script: include_str!("../../park-sources/rouvideo-drama.js") },
+    PluginDef { key: "hongguo", name: "红果短剧", script: include_str!("../../park-sources/hongguo.js"), requires_proxy: false },
+    PluginDef { key: "huangdou", name: "黄豆短剧", script: include_str!("../../park-sources/huangdou.js"), requires_proxy: true },
+    PluginDef { key: "drama91", name: "91短剧", script: include_str!("../../park-sources/drama91.js"), requires_proxy: true },
+    PluginDef { key: "huangguo", name: "黄果短剧", script: include_str!("../../park-sources/huangguo.js"), requires_proxy: true },
+    PluginDef { key: "rouvideo-drama", name: "肉视频短剧", script: include_str!("../../park-sources/rouvideo-drama.js"), requires_proxy: true },
 ];
 
 fn find_plugin(key: &str) -> Option<&'static PluginDef> {
@@ -322,6 +326,7 @@ pub struct ParkSourceInfo {
     pub key: String,
     pub name: String,
     pub homepage: String,
+    pub description: String,
     /// 是否标注需要代理/VPN（vpnHint）
     pub vpn_hint: bool,
     /// 运行时能否加载该插件并取得 manifest
@@ -332,34 +337,40 @@ pub struct ParkSourceInfo {
     pub default_feed: String,
 }
 
-/// 是否检测到代理。前端据此决定是否显示「AI 短剧」入口。
+/// 是否检测到代理。前端据此展示代理状态，并决定是否包含需代理的 AI 短剧源。
 #[tauri::command]
 pub fn park_proxy_available() -> bool {
     fm_core::net::proxy_is_enabled()
 }
 
-/// 列出已接入的 Park 源，并并行预热各自引擎。
-/// 未检测到代理时返回空列表 —— 默认关闭入口。
+/// 列出当前可用的短剧源，并并行预热各自引擎。
+/// 未检测到代理时只保留可直连的源（如红果官网），需代理的 AI 短剧源不返回。
 #[tauri::command]
 pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
-    if !fm_core::net::proxy_is_enabled() {
+    let proxy_on = fm_core::net::proxy_is_enabled();
+    let plugins: Vec<&'static PluginDef> = PLUGINS
+        .iter()
+        .filter(|p| proxy_on || !p.requires_proxy)
+        .collect();
+    if plugins.is_empty() {
         return Vec::new();
     }
-    let tasks: Vec<_> = PLUGINS
-        .iter()
+    let tasks: Vec<_> = plugins
+        .into_iter()
         .map(|p| {
             let key = p.key.to_string();
             let label = p.name;
+            let requires_proxy = p.requires_proxy;
             tokio::task::spawn_blocking(move || {
                 let result = engine_for(&key);
-                (key, label, result)
+                (key, label, requires_proxy, result)
             })
         })
         .collect();
 
     let mut out = Vec::new();
     for task in tasks {
-        let Ok((key, label, result)) = task.await else {
+        let Ok((key, label, requires_proxy, result)) = task.await else {
             continue;
         };
         match result {
@@ -383,7 +394,8 @@ pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
                     key,
                     name: manifest["name"].as_str().unwrap_or(label).to_string(),
                     homepage: manifest["homepage"].as_str().unwrap_or("").to_string(),
-                    vpn_hint: manifest["network"]["vpnHint"].as_bool().unwrap_or(false),
+                    description: manifest["description"].as_str().unwrap_or("").to_string(),
+                    vpn_hint: requires_proxy || manifest["network"]["vpnHint"].as_bool().unwrap_or(false),
                     ready: true,
                     error: None,
                     feeds,
@@ -394,7 +406,8 @@ pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
                 key,
                 name: label.to_string(),
                 homepage: String::new(),
-                vpn_hint: false,
+                description: String::new(),
+                vpn_hint: requires_proxy,
                 ready: false,
                 error: Some(error),
                 feeds: Vec::new(),
@@ -498,6 +511,49 @@ mod tests {
                 p.key
             );
         }
+    }
+
+    /// 红果官网插件实网冒烟（需网络，默认不随 CI 运行）：
+    ///   cargo test -p awesome-zhuiju-desktop --lib hongguo_live_smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn hongguo_live_smoke() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let page = invoke_async(
+                "hongguo",
+                "feed",
+                vec![json!("real-drama"), json!({ "page": 1, "options": {} })],
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("红果分类列表失败");
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            assert!(!items.is_empty(), "红果分类列表为空");
+            let id = items[0]["id"].as_str().unwrap().to_string();
+
+            let detail = invoke_async("hongguo", "detail", vec![json!(id)], Duration::from_secs(30))
+                .await
+                .expect("红果详情失败");
+            let chapters = detail["chapters"].as_array().cloned().unwrap_or_default();
+            assert!(!chapters.is_empty(), "红果详情没有公开分集");
+            let episode = chapters[0]["id"].as_str().unwrap().to_string();
+
+            let videos = invoke_async(
+                "hongguo",
+                "videos",
+                vec![json!(id), json!(episode)],
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("红果播放地址失败");
+            let url = videos[0]["url"].as_str().unwrap_or_default();
+            assert!(url.starts_with("https://"), "播放地址异常: {url}");
+            eprintln!("[hongguo] live smoke ok: {} → {}", id, url);
+        });
     }
 
     /// 冷启动 vs 引擎复用耗时对比。需要网络与代理，默认不随 CI 运行：

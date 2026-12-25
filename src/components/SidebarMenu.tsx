@@ -6,10 +6,12 @@ interface Props {
   homeActive: boolean;
   onSelectHome: () => void;
   onSelectCat: (cat: Category) => void;
-  /** 是否检测到代理：决定「AI 短剧」入口是否可用 */
+  /** 短剧源是否已就绪（红果官网可直连，AI 短剧源按代理情况出现） */
   parkEnabled: boolean;
   parkActive: boolean;
   onSelectPark: () => void;
+  /** 是否检测到代理（仅用于底部状态提示） */
+  proxyOnline?: boolean;
   /** TV 大屏模式开关 */
   tvMode?: boolean;
   onToggleTv?: () => void;
@@ -57,6 +59,7 @@ export function SidebarMenu({
   parkEnabled,
   parkActive,
   onSelectPark,
+  proxyOnline = false,
   tvMode = false,
   onToggleTv,
   onOpenSources,
@@ -125,33 +128,19 @@ export function SidebarMenu({
 
         <div className="sidebar-divider my-3.5 mx-2.5" />
 
-        <div className="sidebar-label mb-2 px-2.5">插件源</div>
+        <div className="sidebar-label mb-2 px-2.5">短剧</div>
         <div className="flex flex-col gap-0.5">
           <button
             onClick={onSelectPark}
-            className={`nav-item ${parkActive ? "active" : ""} ${
-              parkEnabled ? "" : "disabled"
-            }`}
-            title={parkEnabled ? "AI 短剧" : "需开启代理/VPN 后使用"}
+            className={`nav-item ${parkActive ? "active" : ""}`}
+            title={
+              parkEnabled
+                ? "红果短剧 / AI 短剧插件源"
+                : "正在加载短剧源（红果官网可直接访问）"
+            }
           >
             <NavIcon d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm5 15h6m-3-4v4" />
-            <span className="flex-1">AI 短剧</span>
-            {!parkEnabled && (
-              <svg
-                className="h-3.5 w-3.5"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                style={{ color: "var(--text-tertiary)" }}
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={1.5}
-                  d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"
-                />
-              </svg>
-            )}
+            <span className="flex-1">短剧</span>
           </button>
         </div>
       </nav>
@@ -187,11 +176,11 @@ export function SidebarMenu({
           <span
             className="h-1.5 w-1.5 rounded-full"
             style={{
-              background: parkEnabled ? "var(--green)" : "var(--text-tertiary)",
-              boxShadow: parkEnabled ? "0 0 0 4px rgba(79,209,165,0.16)" : "none",
+              background: proxyOnline ? "var(--green)" : "var(--text-tertiary)",
+              boxShadow: proxyOnline ? "0 0 0 4px rgba(79,209,165,0.16)" : "none",
             }}
           />
-          {parkEnabled ? "代理已连接" : "未检测到代理"}
+          {proxyOnline ? "代理已连接" : "未检测到代理 · 红果直连"}
         </div>
       </div>
     </aside>

@@ -153,20 +153,30 @@ export function ParkView({
           className="text-[22px] font-bold tracking-tight"
           style={{ color: "var(--foreground)" }}
         >
-          {source?.name ?? "AI 短剧"}
+          {source?.name ?? "短剧"}
         </h2>
         {!listLoading && groups.length > 0 && (
           <span className="text-[13px]" style={{ color: "var(--text-tertiary)" }}>
             {groups.length} 部
           </span>
         )}
-        <span
-          className="ml-auto shrink-0 text-[12px]"
+        {source && (
+          <span
+            className="ml-auto shrink-0 text-[12px]"
+            style={{ color: "var(--text-tertiary)" }}
+          >
+            {source.vpn_hint ? "需代理/VPN · 插件源" : "插件源"}
+          </span>
+        )}
+      </div>
+      {source?.description && (
+        <p
+          className="mb-1 mt-1.5 text-[12.5px] leading-relaxed"
           style={{ color: "var(--text-tertiary)" }}
         >
-          需代理/VPN · 插件源
-        </span>
-      </div>
+          {source.description}
+        </p>
+      )}
 
       {/* ── 源切换 ── */}
       {sources.length > 1 && (
@@ -215,6 +225,14 @@ export function ParkView({
           >
             退出搜索
           </button>
+          {source?.key === "hongguo" && (
+            <span
+              className="w-full text-[12px]"
+              style={{ color: "var(--text-tertiary)" }}
+            >
+              红果官网搜索接口需要浏览器校验：这里在已加载的红果片单里搜索，先浏览几页分类/榜单可扩大范围。
+            </span>
+          )}
         </div>
       )}
 
@@ -239,8 +257,8 @@ export function ParkView({
         )
       ) : failed || sources.length === 0 ? (
         <EmptyState
-          title="暂时无法连接 AI 短剧源"
-          hint="请确认代理/VPN 已开启后重试"
+          title="暂时没有可用的短剧源"
+          hint="请检查网络后重试；AI 短剧源需开启代理/VPN，红果短剧可直接连接"
           action={{ label: "重试", onClick: onRetry }}
         />
       ) : groups.length > 0 ? (

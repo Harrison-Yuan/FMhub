@@ -8,9 +8,113 @@
 use crate::models::{SourceGroup, VideoDetail, VideoItem};
 use crate::parser::extract_episode_num;
 
+/// 播放失败的粗分类（由播放器/代理上报），用于决定是否继续自动兜底。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Cancelled,
+    Decode,
+    Timeout,
+    Network,
+    Media,
+    SourceRejected,
+    Unknown,
+}
+
+impl FailureKind {
+    /// 解析前端上报的失败类型；无法识别时按 Unknown 处理。
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cancelled" | "canceled" | "abort" => Self::Cancelled,
+            "decode" | "decoder" | "black-screen" => Self::Decode,
+            "timeout" | "stall" | "first-frame-timeout" => Self::Timeout,
+            "network" | "net" | "http" => Self::Network,
+            "media" | "source" | "src" => Self::Media,
+            "rejected" | "forbidden" | "source-rejected" => Self::SourceRejected,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// 用户主动取消时不再自动换线路/换源。
+    pub fn allows_auto_fallback(self) -> bool {
+        !matches!(self, Self::Cancelled)
+    }
+}
+
+/// 失败后是否可以自动兜底（未上报失败时按可兜底处理）。
+pub fn should_try_next_source(failure: Option<FailureKind>) -> bool {
+    failure
+        .map(FailureKind::allows_auto_fallback)
+        .unwrap_or(true)
+}
+
 /// 候选源的唯一标识（与前端 triedSources 保持一致）
 pub fn candidate_key(item: &VideoItem) -> String {
     format!("{}|{}", item.source.api_url, item.id)
+}
+
+/// 候选源兜底状态：记录已尝试来源，按顺序产出下一批待尝试候选。
+#[derive(Debug, Default)]
+pub struct FallbackTracker {
+    tried: Vec<String>,
+}
+
+impl FallbackTracker {
+    pub fn new(tried: Vec<String>) -> Self {
+        let mut tracker = Self { tried: Vec::new() };
+        for key in tried {
+            if !tracker.tried.contains(&key) {
+                tracker.tried.push(key);
+            }
+        }
+        tracker
+    }
+
+    pub fn tried(&self) -> &[String] {
+        &self.tried
+    }
+
+    pub fn mark_tried(&mut self, item: &VideoItem) {
+        let key = candidate_key(item);
+        if !self.tried.contains(&key) {
+            self.tried.push(key);
+        }
+    }
+
+    /// 取下一批待尝试候选：用户取消时返回空；已尝试的跳过。
+    /// 调用方在真正尝试时再 `mark_tried`，命中后其余候选不会被误记为已尝试。
+    pub fn take_next<'a>(
+        &mut self,
+        candidates: &'a [VideoItem],
+        limit: usize,
+        failure: Option<FailureKind>,
+    ) -> Vec<&'a VideoItem> {
+        if !should_try_next_source(failure) {
+            return Vec::new();
+        }
+        let limit = limit.max(1);
+        candidates
+            .iter()
+            .filter(|item| !self.tried.contains(&candidate_key(item)))
+            .take(limit)
+            .collect()
+    }
+}
+
+/// 同源多线路（分组）兜底：从当前线路之后循环查找第一条未尝试过的线路。
+/// 返回 None 表示没有可用线路（或用户已取消）。
+pub fn next_line_index(
+    active: usize,
+    total: usize,
+    tried: &[usize],
+    failure: Option<FailureKind>,
+) -> Option<usize> {
+    if total == 0 || !should_try_next_source(failure) {
+        return None;
+    }
+    let active = active % total;
+    (1..total)
+        .map(|step| (active + step) % total)
+        .find(|index| !tried.contains(index))
 }
 
 /// 下一个候选源：跳过已尝试过的，按给定顺序取前 `limit` 个
@@ -191,5 +295,50 @@ mod tests {
         );
         assert_eq!(resolve_resume_label(&d, ""), None);
         assert_eq!(resolve_resume_label(&d, "第9集"), None);
+    }
+
+    #[test]
+    fn parses_failure_kind_and_stops_on_cancel() {
+        assert_eq!(FailureKind::parse("cancelled"), FailureKind::Cancelled);
+        assert_eq!(FailureKind::parse(" DECODE "), FailureKind::Decode);
+        assert_eq!(FailureKind::parse("timeout"), FailureKind::Timeout);
+        assert_eq!(FailureKind::parse("wat"), FailureKind::Unknown);
+        assert!(!FailureKind::Cancelled.allows_auto_fallback());
+        assert!(FailureKind::Decode.allows_auto_fallback());
+        assert!(!should_try_next_source(Some(FailureKind::Cancelled)));
+        assert!(should_try_next_source(None));
+    }
+
+    #[test]
+    fn fallback_tracker_skips_tried_and_marks_attempts() {
+        let candidates = vec![item("a", "1"), item("b", "2"), item("c", "3")];
+        let mut tracker = FallbackTracker::new(vec![candidate_key(&candidates[0])]);
+        let next = tracker.take_next(&candidates, 2, None);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0].source.name, "b");
+        assert_eq!(next[1].source.name, "c");
+        // 未真正尝试前不会写入已尝试列表
+        assert_eq!(tracker.tried().len(), 1);
+        tracker.mark_tried(next[0]);
+        assert_eq!(tracker.tried().len(), 2);
+        assert!(tracker
+            .take_next(&candidates, 2, Some(FailureKind::Cancelled))
+            .is_empty());
+    }
+
+    #[test]
+    fn next_line_wraps_and_returns_none_when_exhausted() {
+        assert_eq!(next_line_index(0, 3, &[0], None), Some(1));
+        assert_eq!(next_line_index(1, 3, &[0, 1], None), Some(2));
+        // 从中间开始循环查找前面的线路
+        assert_eq!(next_line_index(1, 3, &[1, 2], None), Some(0));
+        assert_eq!(next_line_index(0, 3, &[0, 1, 2], None), None);
+        assert_eq!(next_line_index(0, 1, &[0], None), None);
+        assert_eq!(next_line_index(2, 0, &[], None), None);
+        // 用户取消时不再自动换线路
+        assert_eq!(
+            next_line_index(0, 3, &[0], Some(FailureKind::Cancelled)),
+            None
+        );
     }
 }

@@ -1,11 +1,20 @@
 import { useState, useEffect, useRef } from "react";
 import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
-import { prefetchMedia } from "../lib/api";
+import { playbackLinePlan, prefetchMedia } from "../lib/api";
 import type { VideoDetail, EpisodeItem, VideoItem } from "../types";
-import { cleanEpisodeLabel, findEpisodeIndex, getSourceDisplayName } from "../lib/utils";
+import { cleanEpisodeLabel, findEpisodeIndex, formatClock, getSourceDisplayName } from "../lib/utils";
+import {
+  PICTURE_MODE_META,
+  nextPictureMode,
+  normalizePictureMode,
+  pictureModeSettingKey,
+  type PictureMode,
+  type PlayerFailureKind,
+} from "../lib/playerDisplay";
 import {
   addFavorite,
+  getProgress,
   getSetting,
   isFavorite,
   removeFavorite,
@@ -34,7 +43,10 @@ interface Props {
   onPlay: (url: string, episodeLabel: string) => void;
   onSwitchSource: (item: VideoItem) => void;
   /** 本源所有线路都失败时，自动切到下一个候选源；返回是否已切换 */
-  onFallbackSource?: (episodeLabel: string) => Promise<boolean>;
+  onFallbackSource?: (
+    episodeLabel: string,
+    failure?: PlayerFailureKind,
+  ) => Promise<boolean>;
   onBack: () => void;
 }
 
@@ -71,6 +83,66 @@ export function DetailView({
   // 自动换线路：记录本集已经失败过的分组，避免来回兜圈子
   const triedGroupsRef = useRef<Set<number>>(new Set());
   const fallingBackRef = useRef(false);
+
+  // ── 续播提示 & 下一集倒计时（借鉴红果的「播完自动接下一集」体验）──
+  const [resumeSeconds, setResumeSeconds] = useState(0);
+  const [upNext, setUpNext] = useState<{
+    label: string;
+    url: string;
+    remaining: number;
+  } | null>(null);
+  const upNextTimerRef = useRef(0);
+  const handlePlayRef = useRef<(url: string, label: string) => void>(() => {});
+
+  const clearUpNext = () => {
+    window.clearInterval(upNextTimerRef.current);
+    upNextTimerRef.current = 0;
+    setUpNext(null);
+  };
+
+  useEffect(() => {
+    return () => window.clearInterval(upNextTimerRef.current);
+  }, []);
+
+  // ── 播放器呈现：画面铺放（按剧记忆）、锐化、防休眠、关灯 ──
+  const [pictureMode, setPictureMode] = useState<PictureMode>("fit");
+  const [sharpen, setSharpen] = useState(0);
+  const [keepAwake, setKeepAwake] = useState(true);
+  const [lightsOff, setLightsOff] = useState(false);
+  const [enhanceOpen, setEnhanceOpen] = useState(false);
+
+  useEffect(() => {
+    setPictureMode(
+      normalizePictureMode(getSetting(pictureModeSettingKey(detail.title), "fit")),
+    );
+    const strength = Number(getSetting("video_sharpen", "0"));
+    setSharpen(
+      Number.isFinite(strength) ? Math.max(0, Math.min(100, strength)) : 0,
+    );
+    setKeepAwake(getSetting("keep_awake", "1") !== "0");
+  }, [detail.title]);
+
+  const cyclePictureMode = () => {
+    const next = nextPictureMode(pictureMode);
+    setPictureMode(next);
+    setSetting(pictureModeSettingKey(detail.title), next);
+  };
+
+  const changeSharpen = (value: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(value)));
+    setSharpen(clamped);
+    setSetting("video_sharpen", String(clamped));
+  };
+
+  const toggleKeepAwake = () => {
+    const next = !keepAwake;
+    setKeepAwake(next);
+    setSetting("keep_awake", next ? "1" : "0");
+  };
+
+  useEffect(() => {
+    setResumeSeconds(playingLabel ? getProgress(detail.title, playingLabel) : 0);
+  }, [playingLabel, detail.title]);
 
   const displayedEps = showAll ? episodes : episodes.slice(0, 30);
 
@@ -125,6 +197,8 @@ export function DetailView({
   }, [episodes]);
 
   const handlePlay = (url: string, label: string) => {
+    // 手动选集 / 立即播放下一集：取消待执行的倒计时
+    clearUpNext();
     // 用户主动选集 → 这一集的每条线路都重新给一次机会
     triedGroupsRef.current = new Set();
     setPlayingLabel(label);
@@ -140,6 +214,7 @@ export function DetailView({
       });
     }
   };
+  handlePlayRef.current = handlePlay;
 
   // ── 连播：上一集 / 下一集 / 播完自动接下一集 ──
   const [autoNext, setAutoNext] = useState(
@@ -166,50 +241,85 @@ export function DetailView({
 
   const handleEnded = () => {
     const { autoNext: enabled, next } = stepRef.current;
-    if (!enabled || !next) return;
-    triedGroupsRef.current = new Set();
-    setPlayingLabel(next.label);
-    setPlayKey((k) => k + 1);
-    onPlay(next.url, next.label);
-    toast(`自动连播 · ${cleanEpisodeLabel(next.label)}`, "info");
+    if (!enabled) return;
+    if (!next) {
+      toast("已经播到最后一集了", "info");
+      return;
+    }
+    clearUpNext();
+    let remaining = 5;
+    setUpNext({ label: next.label, url: next.url, remaining });
+    upNextTimerRef.current = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        window.clearInterval(upNextTimerRef.current);
+        upNextTimerRef.current = 0;
+        setUpNext(null);
+        toast(`自动连播 · ${cleanEpisodeLabel(next.label)}`, "info");
+        handlePlayRef.current(next.url, next.label);
+      } else {
+        setUpNext((prev) => (prev ? { ...prev, remaining } : prev));
+      }
+    }, 1000);
   };
 
   /**
-   * 播放器报错 / 首帧超时：先在本详情内换线路，线路穷尽后交给上层换源。
+   * 播放器报错 / 首帧超时 / 解码黑屏：先由 core 决定本详情内是否换线路，
+   * 线路穷尽后交给上层换源（同样由 core 决定候选顺序与是否允许兜底）。
    * 全部失败时保留播放器的错误遮罩，用户仍可手动重试或点右侧「播放来源」。
    */
-  const handleError = async () => {
+  const handleError = async (failure?: PlayerFailureKind) => {
     if (fallingBackRef.current) return;
+    clearUpNext();
     const label = playingLabel;
     triedGroupsRef.current.add(activeGroup);
 
-    for (let step = 1; step < groups.length; step += 1) {
-      const index = (activeGroup + step) % groups.length;
-      if (triedGroupsRef.current.has(index)) continue;
+    let index: number | null = null;
+    try {
+      const plan = await playbackLinePlan(
+        activeGroup,
+        groups.length,
+        Array.from(triedGroupsRef.current),
+        failure ?? null,
+      );
+      index = plan.index;
+    } catch {
+      // 后端不可用（网页预览）时按同一规则本地兜底
+      for (let step = 1; step < groups.length; step += 1) {
+        const candidate = (activeGroup + step) % groups.length;
+        if (!triedGroupsRef.current.has(candidate)) {
+          index = candidate;
+          break;
+        }
+      }
+    }
+
+    if (index !== null) {
       const eps = groups[index]?.episodes ?? [];
       const epIdx = findEpisodeIndex(eps, label);
       const target = (epIdx >= 0 && eps[epIdx]) || eps[0];
-      if (!target) continue;
-      triedGroupsRef.current.add(index);
-      fallingBackRef.current = true;
-      setActiveGroup(index);
-      setShowAll(eps.length <= 30);
-      setPlayingLabel(target.label);
-      setPlayKey((k) => k + 1);
-      onPlay(target.url, target.label);
-      toast(
-        `该线路无法播放，已切到「${getSourceDisplayName(groups[index].source_name)}」`,
-        "info",
-      );
-      window.setTimeout(() => {
-        fallingBackRef.current = false;
-      }, 1000);
-      return;
+      if (target) {
+        triedGroupsRef.current.add(index);
+        fallingBackRef.current = true;
+        setActiveGroup(index);
+        setShowAll(eps.length <= 30);
+        setPlayingLabel(target.label);
+        setPlayKey((k) => k + 1);
+        onPlay(target.url, target.label);
+        toast(
+          `该线路无法播放，已切到「${getSourceDisplayName(groups[index].source_name)}」`,
+          "info",
+        );
+        window.setTimeout(() => {
+          fallingBackRef.current = false;
+        }, 1000);
+        return;
+      }
     }
 
-    if (!onFallbackSource) return;
+    if (!onFallbackSource || failure === "cancelled") return;
     fallingBackRef.current = true;
-    await onFallbackSource(label);
+    await onFallbackSource(label, failure);
     fallingBackRef.current = false;
   };
 
@@ -265,6 +375,7 @@ export function DetailView({
   }, [episodes, playingLabel, playing]);
 
   const handleSourceChange = (index: number) => {
+    clearUpNext();
     const prevLabel = playingLabel;
     triedGroupsRef.current.add(index);
     setActiveGroup(index);
@@ -286,7 +397,7 @@ export function DetailView({
 
   return (
     <div
-      className="flex h-screen w-screen flex-col overflow-hidden animate-fade-in"
+      className="relative flex h-screen w-screen flex-col overflow-hidden animate-fade-in"
       style={{ background: "var(--background)" }}
     >
       {/* ── Main content: left-right layout ── */}
@@ -322,7 +433,10 @@ export function DetailView({
         {/* ── Left: Player area (flex-1 填充剩余空间) ── */}
         <div className="flex flex-1 flex-col overflow-hidden">
           {playing && streamSrc ? (
-            <div className="flex flex-1 items-center justify-center bg-black">
+            <div
+              className="relative flex flex-1 items-center justify-center bg-black"
+              style={{ zIndex: lightsOff ? 51 : undefined }}
+            >
               <div className="h-full w-full max-h-full">
                 <VideoPlayer
                   url={streamSrc}
@@ -331,11 +445,133 @@ export function DetailView({
                   title={detail.title}
                   episodeLabel={playingLabel}
                   playKey={playKey}
+                  pictureMode={pictureMode}
+                  sharpen={sharpen}
+                  keepAwake={keepAwake}
                   onEnded={handleEnded}
-                  onError={() => void handleError()}
+                  onError={(reason) => void handleError(reason)}
                   onRetry={handleRetry}
                 />
               </div>
+              {/* 播放器呈现工具条：画面模式 / 锐化 / 防休眠 / 关灯 */}
+              <div className="fm-player-toolbar absolute right-4 top-4 z-40 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="fm-player-tool-btn"
+                  onClick={cyclePictureMode}
+                  title={`画面模式：${PICTURE_MODE_META[pictureMode].hint}`}
+                >
+                  画面 · {PICTURE_MODE_META[pictureMode].label}
+                </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    className="fm-player-tool-btn"
+                    aria-pressed={sharpen > 0}
+                    onClick={() => setEnhanceOpen((v) => !v)}
+                    title="画质增强（锐化只影响播放画面，不改动源文件）"
+                  >
+                    增强{sharpen > 0 ? ` · ${sharpen}%` : ""}
+                  </button>
+                  {enhanceOpen && (
+                    <div className="fm-player-popover absolute right-0 top-full mt-2 w-[220px] rounded-xl p-3">
+                      <div className="flex items-center justify-between text-[11.5px] font-medium">
+                        <span>锐化强度</span>
+                        <output>{sharpen}%</output>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={sharpen}
+                        onChange={(event) =>
+                          changeSharpen(Number(event.target.value))
+                        }
+                        className="mt-2 w-full accent-indigo-400"
+                        aria-label="锐化强度"
+                      />
+                      <p className="mt-1 text-[11px] leading-relaxed opacity-70">
+                        0 为关闭；只增强播放画面，下载文件保持原画。
+                      </p>
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="fm-player-tool-btn"
+                  aria-pressed={keepAwake}
+                  onClick={toggleKeepAwake}
+                  title={keepAwake ? "播放时阻止系统休眠（点击关闭）" : "已关闭防休眠"}
+                >
+                  防休眠
+                </button>
+                <button
+                  type="button"
+                  className="fm-player-tool-btn"
+                  aria-pressed={lightsOff}
+                  onClick={() => setLightsOff((v) => !v)}
+                  title={lightsOff ? "退出关灯模式" : "关灯模式：压暗周围界面，只留播放画面"}
+                >
+                  关灯
+                </button>
+              </div>
+              {/* 下一集倒计时浮层：播完先给 5 秒反悔时间，再自动连播 */}
+              {upNext && (
+                <div
+                  className="absolute bottom-24 right-6 z-30 w-[264px] rounded-2xl p-4"
+                  style={{
+                    background: "rgba(18,18,26,0.88)",
+                    backdropFilter: "blur(16px)",
+                    WebkitBackdropFilter: "blur(16px)",
+                    border: "1px solid rgba(255,255,255,0.12)",
+                    boxShadow: "0 18px 48px rgba(0,0,0,0.5)",
+                  }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className="text-[11px] font-medium uppercase tracking-wider"
+                      style={{ color: "rgba(255,255,255,0.55)" }}
+                    >
+                      即将播放下一集
+                    </span>
+                    <span
+                      className="flex h-8 w-8 items-center justify-center rounded-full text-[13px] font-bold text-white"
+                      style={{ background: "var(--gradient-hero)" }}
+                    >
+                      {upNext.remaining}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-[15px] font-semibold text-white">
+                    {cleanEpisodeLabel(upNext.label)}
+                  </p>
+                  <p
+                    className="mt-0.5 text-[11.5px]"
+                    style={{ color: "rgba(255,255,255,0.5)" }}
+                  >
+                    {upNext.remaining} 秒后自动连播
+                  </p>
+                  <div className="mt-3 flex items-center gap-2">
+                    <button
+                      onClick={() => handlePlay(upNext.url, upNext.label)}
+                      className="flex-1 rounded-lg py-1.5 text-[12px] font-semibold text-white transition-all active:scale-[0.97]"
+                      style={{ background: "var(--gradient-hero)" }}
+                    >
+                      立即播放
+                    </button>
+                    <button
+                      onClick={clearUpNext}
+                      className="rounded-lg px-3 py-1.5 text-[12px] font-medium transition-colors hover:bg-white/10"
+                      style={{
+                        border: "1px solid rgba(255,255,255,0.18)",
+                        color: "rgba(255,255,255,0.75)",
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : playing && videoResolving ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-black">
@@ -524,6 +760,34 @@ export function DetailView({
               </p>
             )}
 
+            {/* 续播提示：当前集存在上次进度时告知用户已自动续播 */}
+            {resumeSeconds > 0 && playingLabel && (
+              <div
+                className="mb-4 flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium"
+                style={{
+                  background: "var(--blue-bg)",
+                  color: "var(--blue)",
+                  border: "1px solid var(--blue-border)",
+                }}
+              >
+                <svg
+                  className="h-3.5 w-3.5 shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M12 8v4l3 2m6-2a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+                上次看到 {cleanEpisodeLabel(playingLabel)} ·{" "}
+                {formatClock(resumeSeconds)}，已为你续播
+              </div>
+            )}
+
             {/* ── 来源选择（多源同片） ── */}
             {candidates.length > 1 && (
               <div className="mb-4">
@@ -629,7 +893,11 @@ export function DetailView({
                   direction="next"
                 />
                 <button
-                  onClick={() => setAutoNext((v) => !v)}
+                  onClick={() => {
+                    // 关闭自动连播时，取消正在倒计时的下一集
+                    if (autoNext) clearUpNext();
+                    setAutoNext((v) => !v);
+                  }}
                   className="ml-auto flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-all duration-200 active:scale-[0.96]"
                   style={{
                     border: `1px solid ${autoNext ? "var(--blue-border)" : "var(--border)"}`,
@@ -657,6 +925,8 @@ export function DetailView({
               episodes={episodes}
               displayedEps={displayedEps}
               playing={playing}
+              playingLabel={playingLabel}
+              progressFor={(label) => getProgress(detail.title, label)}
               showAll={showAll}
               onPlay={handlePlay}
               onToggleShowAll={() => setShowAll(!showAll)}
@@ -664,6 +934,18 @@ export function DetailView({
           </div>
         </div>
       </main>
+      {/* 关灯模式遮罩：压暗周围界面，点击任意空白处或再次点「关灯」退出 */}
+      <div
+        className="fm-lights-overlay"
+        style={{
+          opacity: lightsOff ? 1 : 0,
+          pointerEvents: lightsOff ? "auto" : "none",
+        }}
+        onClick={() => {
+          if (lightsOff) setLightsOff(false);
+        }}
+        aria-hidden={!lightsOff}
+      />
     </div>
   );
 }

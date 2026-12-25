@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { SearchResult, VideoDetail, VideoItem, Category } from "../types";
+import type { PlayerFailureKind } from "./playerDisplay";
 
 export class ApiError extends Error {
   constructor(message: string, public readonly code: string) {
@@ -137,12 +138,33 @@ export async function playbackFallback(
   tried: string[],
   episodeLabel: string,
   limit = 2,
+  failure?: PlayerFailureKind | null,
 ): Promise<FallbackOutcome> {
   return invoke<FallbackOutcome>("playback_fallback", {
     candidates,
     tried,
     episodeLabel,
     limit,
+    failure: failure ?? null,
+  });
+}
+
+export interface LinePlan {
+  index: number | null;
+}
+
+/** 同源多线路兜底决策（由 fm-core 统一计算下一条未尝试线路） */
+export async function playbackLinePlan(
+  active: number,
+  total: number,
+  tried: number[],
+  failure?: PlayerFailureKind | null,
+): Promise<LinePlan> {
+  return invoke<LinePlan>("playback_line_plan", {
+    active,
+    total,
+    tried,
+    failure: failure ?? null,
   });
 }
 
@@ -225,6 +247,15 @@ export async function prefetchMedia(
       url,
       referer: referer ?? null,
     });
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 播放期间防休眠（桌面端系统级；Android 由浏览器 Wake Lock 兜底） */
+export async function setKeepAwake(active: boolean): Promise<void> {
+  try {
+    await invoke("set_keep_awake", { active });
   } catch {
     /* ignore */
   }
@@ -339,7 +370,7 @@ export async function reloadSources(): Promise<number> {
   }
 }
 
-// ─── Hentai-Park 插件源（AI 短剧）────────────────────────────────────────────
+// ─── Hentai-Park 插件源（短剧频道）────────────────────────────────────────────
 
 export interface ParkFeedInfo {
   key: string;
@@ -350,6 +381,8 @@ export interface ParkSourceInfo {
   key: string;
   name: string;
   homepage: string;
+  /** 源说明（如红果官网只公开前几集） */
+  description: string;
   /** 是否标注需要代理/VPN */
   vpn_hint: boolean;
   /** 离线自检：运行时能否加载该插件 */
@@ -376,7 +409,7 @@ export interface ParkPage {
   has_more: boolean;
 }
 
-/** 是否检测到代理（决定「AI 短剧」入口是否可用） */
+/** 是否检测到代理（用于短剧频道的代理状态提示） */
 export async function parkProxyAvailable(): Promise<boolean> {
   try {
     return await invoke<boolean>("park_proxy_available");
@@ -385,7 +418,7 @@ export async function parkProxyAvailable(): Promise<boolean> {
   }
 }
 
-/** 已接入的 AI 短剧源；未检测到代理时后端返回空数组 */
+/** 当前可用的短剧源：未检测到代理时只返回可直连的源（如红果官网） */
 export async function parkListSources(): Promise<ParkSourceInfo[]> {
   try {
     return await invoke<ParkSourceInfo[]>("park_list_sources");

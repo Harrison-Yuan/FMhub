@@ -3,12 +3,14 @@ import type { Category } from "../types";
 import { CORE_CATEGORIES } from "../types";
 import { fetchCategories, fetchSubcategories, searchCategory, searchVideo, nextSearchId, parkProxyAvailable, parkListSources, type ParkSourceInfo } from "../lib/api";
 import {
+  formatClock,
   posterFallbackStyle,
   groupByTitle,
   normalizeTitle,
   type TitleGroup,
 } from "../lib/utils";
 import {
+  getProgress,
   readFavorites,
   readRecent,
   removeFavorite,
@@ -30,7 +32,6 @@ import {
   SkeletonGrid,
   mergeGroups,
 } from "./BrowseParts";
-import { toast } from "./Toast";
 
 interface Props {
   query: string;
@@ -105,16 +106,15 @@ export function SearchView({
   /** 「全部」聚合视图里每个子分类已翻到第几页 */
   const aggPagesRef = useRef<Record<string, number>>({});
 
-  // ── AI 短剧（Hentai-Park 插件源，需代理）──
-  const [parkEnabled, setParkEnabled] = useState<boolean | null>(null);
+  // ── 短剧频道（插件源）：红果官网可直连，AI 短剧源按代理状态出现 ──
+  const [parkProxyOk, setParkProxyOk] = useState(false);
   const [parkActive, setParkActive] = useState(false);
   const [parkSources, setParkSources] = useState<ParkSourceInfo[]>([]);
   const [parkLoading, setParkLoading] = useState(false);
   const [parkFailed, setParkFailed] = useState(false);
   /** 插件源内搜索词：与其他分类一致，搜索框在当前视图内生效 */
   const [parkQuery, setParkQuery] = useState("");
-  /** 是否已在后台预热过引擎 */
-  const parkWarmedRef = useRef(false);
+  const parkEnabled = parkProxyOk || parkSources.length > 0;
 
   // ── 固定分类：从后端结果中挑核心 5 类，取不到就用本地兜底 ──
   const refreshCategories = () => {
@@ -135,23 +135,21 @@ export function SearchView({
     refreshCategories();
   }, []);
 
-  // ── 代理检测：决定 AI 短剧入口是否可用；窗口聚焦时复查（代理开关实时生效）──
+  // ── 短剧源探测：红果官网无需代理；窗口聚焦时复查（代理开关实时生效）──
   useEffect(() => {
     let alive = true;
     const refresh = async () => {
       const ok = await parkProxyAvailable();
       if (!alive) return;
-      setParkEnabled(ok);
-      if (!ok) setParkActive(false);
-      // 检测到代理就在后台预热各源引擎（首次调用需初始化 QuickJS，
-      // 提前做掉可让用户进入「AI 短剧」时几乎立刻看到内容）
-      if (ok && !parkWarmedRef.current) {
-        parkWarmedRef.current = true;
-        parkListSources().then((list) => {
-          if (!alive || list.length === 0) return;
+      setParkProxyOk(ok);
+      // 后台预热各源引擎（首次调用需初始化 QuickJS），并拿到当前可用源列表：
+      // 未开代理时后端只返回红果这类可直连的源。
+      parkListSources()
+        .then((list) => {
+          if (!alive) return;
           setParkSources(list);
-        });
-      }
+        })
+        .catch(() => undefined);
     };
     refresh();
     const onFocus = () => refresh();
@@ -214,7 +212,7 @@ export function SearchView({
     loadHome();
   };
 
-  // ── AI 短剧：未开代理时给出引导；已开代理则进入插件源页 ──
+  // ── 短剧频道：进入插件源页（红果直连；AI 短剧源需代理，由后端按代理状态筛选）──
   const loadParkSources = async () => {
     setParkLoading(true);
     setParkFailed(false);
@@ -231,18 +229,14 @@ export function SearchView({
   };
 
   const handleParkClick = () => {
-    if (!parkEnabled) {
-      toast("AI 短剧需要先开启代理/VPN", "info");
-      return;
-    }
     setHomeActive(false);
     setActiveCat(null);
     setActiveSub(null);
     setParkQuery("");
     setParkActive(true);
     onHome();
-    // 后台已预热过就直接用缓存，避免重复初始化与闪屏
-    if (parkSources.length === 0) loadParkSources();
+    // 已预热过就直接用缓存；尚未拿到源时再拉一次
+    if (parkSources.length === 0) void loadParkSources();
   };
 
   // ── 点击分类：按分类名查询（后端翻译成每个源自己的 type_id） ──
@@ -399,6 +393,20 @@ export function SearchView({
     return "home";
   }, [searched, searching, parkActive, activeCat]);
 
+  /** 首页热播精选：按各源播放热度排序的横向榜单条 */
+  const hotPicks = useMemo(() => {
+    if (homeGroups.length < 8) return [];
+    const maxOf = (group: TitleGroup, pick: (c: TitleGroup["candidates"][number]) => number) =>
+      Math.max(0, ...group.candidates.map(pick));
+    return [...homeGroups]
+      .sort(
+        (a, b) =>
+          maxOf(b, (c) => c.hits || 0) - maxOf(a, (c) => c.hits || 0) ||
+          maxOf(b, (c) => c.score || 0) - maxOf(a, (c) => c.score || 0),
+      )
+      .slice(0, 8);
+  }, [homeGroups]);
+
   useEffect(() => {
     const el = sentinelRef.current;
     if (!el || paused) return;
@@ -473,9 +481,10 @@ export function SearchView({
         homeActive={homeActive && view === "home"}
         onSelectHome={handleHomeClick}
         onSelectCat={handleCatClick}
-        parkEnabled={parkEnabled === true}
+        parkEnabled={parkEnabled}
         parkActive={view === "park"}
         onSelectPark={handleParkClick}
+        proxyOnline={parkProxyOk}
         tvMode={tvMode}
         onToggleTv={onToggleTv}
         onOpenSources={() => setSourceManagerOpen(true)}
@@ -600,6 +609,12 @@ export function SearchView({
                           <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 to-transparent px-2 pb-1.5 pt-6">
                             <span className="text-[11px] font-medium text-white/90">
                               {entry.episode || "继续播放"}
+                              {(() => {
+                                const seconds = getProgress(entry.title, entry.episode);
+                                return seconds > 0
+                                  ? ` · ${formatClock(seconds)}`
+                                  : "";
+                              })()}
                             </span>
                           </div>
                           {/* 悬停可移除，不用去设置里清历史 */}
@@ -707,6 +722,89 @@ export function SearchView({
                           {entry.title}
                         </p>
                       </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {hotPicks.length > 0 && (
+                <>
+                  <SectionTitle
+                    title="热播精选"
+                    hint="按各源播放热度排序"
+                    className="px-8 pt-4"
+                  />
+                  <div className="scrollbar-none flex gap-4 overflow-x-auto px-8 pb-2">
+                    {hotPicks.map((group, index) => (
+                      <button
+                        key={group.key}
+                        onClick={() => onSelectGroup(group)}
+                        className="group w-[150px] shrink-0 text-left"
+                        title={group.title}
+                      >
+                        <div
+                          className="relative overflow-hidden rounded-xl"
+                          style={{ aspectRatio: "3/4" }}
+                        >
+                          <div
+                            className="absolute inset-0 flex items-center justify-center"
+                            style={posterFallbackStyle(group.title)}
+                          >
+                            <span className="text-3xl font-bold text-white/90">
+                              {group.title.charAt(0)}
+                            </span>
+                          </div>
+                          {group.poster && (
+                            <ProxiedImg
+                              src={group.poster}
+                              alt={group.title}
+                              title={group.title}
+                              className="absolute inset-0 h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                            />
+                          )}
+                          <span
+                            className="absolute left-2 top-2 z-10 flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[12px] font-bold"
+                            style={{
+                              background:
+                                index < 3
+                                  ? "var(--gradient-hero)"
+                                  : "rgba(0,0,0,0.55)",
+                              backdropFilter: "blur(8px)",
+                              color: "#fff",
+                              boxShadow:
+                                index < 3
+                                  ? "0 4px 12px rgba(99,102,241,0.35)"
+                                  : "none",
+                            }}
+                          >
+                            {index + 1}
+                          </span>
+                          {group.remark && (
+                            <span
+                              className="absolute bottom-2 left-2 z-10 rounded-full px-2 py-0.5 text-[10.5px] font-medium text-white"
+                              style={{
+                                background: "rgba(0,0,0,0.55)",
+                                backdropFilter: "blur(8px)",
+                              }}
+                            >
+                              {group.remark}
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className="mt-2 truncate text-[13px] font-semibold transition-colors duration-200 group-hover:text-[var(--blue)]"
+                          style={{ color: "var(--foreground)" }}
+                        >
+                          {group.title}
+                        </p>
+                        <p
+                          className="mt-0.5 truncate text-[11.5px]"
+                          style={{ color: "var(--text-tertiary)" }}
+                        >
+                          {[group.year, group.area].filter(Boolean).join(" · ") ||
+                            `${group.candidates.length} 个来源`}
+                        </p>
+                      </button>
                     ))}
                   </div>
                 </>

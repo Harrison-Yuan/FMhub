@@ -4,6 +4,7 @@
 // 业务逻辑全部在 fm-core（跨端可复用、可单测）；这里只做薄封装。
 // ═══════════════════════════════════════════════════════════════════════════════
 
+mod keep_awake;
 mod park;
 mod proxy;
 
@@ -120,21 +121,20 @@ pub struct FallbackOutcome {
 
 /// 按 core 的候选顺序依次尝试下一个来源，成功后返回详情与对应集数。
 /// 打开详情时的首选源探测与播放失败后的自动换源共用这一条路径。
+/// `failure` 为播放器上报的失败类型：用户主动取消时不再自动换源。
 #[tauri::command]
 async fn playback_fallback(
     candidates: Vec<VideoItem>,
     tried: Vec<String>,
     episode_label: String,
     limit: Option<usize>,
+    failure: Option<String>,
 ) -> FallbackOutcome {
-    let pool = playback::next_source_candidates(
-        &candidates,
-        &tried,
-        limit.unwrap_or(2),
-    );
-    let mut tried = tried;
+    let failure = failure.as_deref().map(playback::FailureKind::parse);
+    let mut tracker = playback::FallbackTracker::new(tried);
+    let pool = tracker.take_next(&candidates, limit.unwrap_or(2), failure);
     for candidate in pool {
-        tried.push(playback::candidate_key(candidate));
+        tracker.mark_tried(candidate);
         match load_detail_for_item(candidate).await {
             Ok(detail)
                 if !detail.episodes.is_empty() || !detail.source_groups.is_empty() =>
@@ -142,7 +142,7 @@ async fn playback_fallback(
                 let resume_episode =
                     playback::resolve_resume_label(&detail, &episode_label);
                 return FallbackOutcome {
-                    tried,
+                    tried: tracker.tried().to_vec(),
                     active: Some(candidate.clone()),
                     detail: Some(detail),
                     resume_episode,
@@ -152,10 +152,29 @@ async fn playback_fallback(
         }
     }
     FallbackOutcome {
-        tried,
+        tried: tracker.tried().to_vec(),
         active: None,
         detail: None,
         resume_episode: None,
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct LinePlan {
+    pub index: Option<usize>,
+}
+
+/// 同源多线路兜底决策：由 core 统一计算下一条未尝试的线路。
+#[tauri::command]
+fn playback_line_plan(
+    active: usize,
+    total: usize,
+    tried: Vec<usize>,
+    failure: Option<String>,
+) -> LinePlan {
+    let failure = failure.as_deref().map(playback::FailureKind::parse);
+    LinePlan {
+        index: playback::next_line_index(active, total, &tried, failure),
     }
 }
 
@@ -233,6 +252,12 @@ async fn get_proxy_info() -> ProxyInfo {
 #[tauri::command]
 async fn prefetch_media(url: String, referer: Option<String>) {
     proxy::prefetch_media(url, referer).await;
+}
+
+/// 播放期间防休眠（桌面端系统级；Android 由前端 Wake Lock 兜底）
+#[tauri::command]
+fn set_keep_awake(active: bool) {
+    keep_awake::set_active(active);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -452,6 +477,7 @@ pub fn run() {
             search_local,
             get_video_detail,
             playback_fallback,
+            playback_line_plan,
             fetch_categories,
             fetch_subcategories,
             fetch_danmaku,
@@ -459,6 +485,7 @@ pub fn run() {
             get_proxy_port,
             get_proxy_info,
             prefetch_media,
+            set_keep_awake,
             settings_get_all,
             setting_set,
             progress_list,

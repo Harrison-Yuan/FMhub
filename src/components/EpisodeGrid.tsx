@@ -1,11 +1,15 @@
 import type { EpisodeItem } from "../types";
-import { cleanEpisodeLabel } from "../lib/utils";
+import { cleanEpisodeLabel, formatClock } from "../lib/utils";
 
 interface Props {
   episodes: EpisodeItem[];
   displayedEps: EpisodeItem[];
   playing: string | null;
   showAll: boolean;
+  /** 正在播放 / 选中的剧集标签（插件源与采集源统一高亮用） */
+  playingLabel?: string;
+  /** 某集已保存的续播进度（秒），用于在选集上标记「看了一半」 */
+  progressFor?: (label: string) => number;
   onPlay: (url: string, label: string) => void;
   onToggleShowAll: () => void;
 }
@@ -15,6 +19,8 @@ export function EpisodeGrid({
   displayedEps,
   playing,
   showAll,
+  playingLabel,
+  progressFor,
   onPlay,
   onToggleShowAll,
 }: Props) {
@@ -53,11 +59,14 @@ export function EpisodeGrid({
         <>
           <div className="flex flex-wrap gap-1.5">
             {displayedEps.map((e, i) => {
-              const isActive = playing === e.url;
+              const isActive =
+                playing === e.url || (!!playingLabel && playingLabel === e.label);
+              const saved = progressFor ? progressFor(e.label) : 0;
               return (
                 <button
                   key={`${e.url}-${i}`}
                   onClick={() => onPlay(e.url, e.label)}
+                  title={saved > 0 ? `上次看到 ${formatClock(saved)}` : undefined}
                   className="ep-btn relative rounded-md px-2.5 py-1 text-[12px] font-medium transition-all duration-200 active:scale-[0.92]"
                   style={{
                     border: isActive
@@ -91,6 +100,12 @@ export function EpisodeGrid({
                   }}
                 >
                   {cleanEpisodeLabel(e.label)}
+                  {saved > 0 && !isActive && (
+                    <span
+                      className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full"
+                      style={{ background: "var(--primary)" }}
+                    />
+                  )}
                   {isActive && (
                     <span
                       className="absolute bottom-0 left-2 right-2 h-[2px] rounded-full"

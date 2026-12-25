@@ -139,6 +139,18 @@ function episodeNumber(label: string): number | null {
   return match ? Number.parseInt(match[0], 10) : null;
 }
 
+/** 把秒数格式化为 mm:ss / h:mm:ss（续播提示、进度展示用） */
+export function formatClock(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "00:00";
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 /** 在剧集列表里定位目标集：完全一致 → 去分组前缀一致 → 集数数字一致 */
 export function findEpisodeIndex(
   episodes: Array<{ label: string }>,

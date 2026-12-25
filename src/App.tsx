@@ -16,6 +16,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { SearchView } from "./components/SearchView";
 import { DetailView } from "./components/DetailView";
 import type { VideoItem, VideoDetail, SearchUpdateEvent } from "./types";
+import type { PlayerFailureKind } from "./lib/playerDisplay";
 import {
   mergeSearchResults,
   groupByTitle,
@@ -215,7 +216,7 @@ function AppInner() {
   const triedSourcesRef = useRef<Set<string>>(new Set());
 
   const fallbackToNextSource = useCallback(
-    async (episodeLabel: string) => {
+    async (episodeLabel: string, failure?: PlayerFailureKind) => {
       const state = detailRef.current;
       if (!state) return false;
       const tried = Array.from(triedSourcesRef.current);
@@ -230,6 +231,7 @@ function AppInner() {
           tried,
           episodeLabel,
           2,
+          failure,
         );
         triedSourcesRef.current = new Set(outcome.tried);
         if (outcome.active && outcome.detail) {
