@@ -46,7 +46,7 @@ import {
 } from "../lib/store";
 import { ProxiedImg } from "./ProxiedImg";
 import { toast } from "./Toast";
-import { diag } from "../lib/diag";
+import { diag, safeUrl } from "../lib/diag";
 
 /** 片头/片尾跳过秒数上限（与 fm-core::playback::SERIES_SKIP_MAX_SECONDS 对齐） */
 const SKIP_MAX_SECONDS = 600;
@@ -259,9 +259,9 @@ export function DetailView({
   const [detached, setDetached] = useState(false);
   const [resumeSignal, setResumeSignal] = useState(0);
   const positionRef = useRef(0);
-  const detachedRef = useRef(false);
-  detachedRef.current = detached;
   const floatSupported = useRef(supportsFloatingPlayer());
+  // 已经推给小窗的内容（地址 + 集），避免同一份反复重推导致小窗从头加载
+  const floatPushedRef = useRef("");
 
   /**
    * 交给（或更新）悬浮小窗。
@@ -288,6 +288,11 @@ export function DetailView({
       .slice(0, 20)
       .filter((episode) => episode.url && !episode.url.startsWith("park://"))
       .map((episode) => ({ label: episode.label, url: episode.url }));
+    // 同一集的其他线路：小窗里没有选集面板，至少让它自己能换线
+    const alts = candidateLines(playing)
+      .filter((line) => line.url !== url)
+      .slice(0, 3)
+      .map((line) => ({ label: playing, url: line.url, referer: line.referer ?? "" }));
     const opened = await openFloatingPlayer({
       src: url,
       referer: videoReferer ?? "",
@@ -297,11 +302,17 @@ export function DetailView({
       onTop: readFloatPinned(),
       autoNext: getSetting("auto_next", "1") !== "0",
       queue,
+      alts,
     });
     if (!opened) {
       toast("打开小窗失败，当前平台可能不支持", "error");
       return;
     }
+    floatPushedRef.current = `${url}::${playing}`;
+    diag(
+      "float",
+      `推送小窗 ep="${playing}" alts=${alts.length} src=${safeUrl(url)}`,
+    );
     setDetached(true);
   };
 
@@ -385,6 +396,17 @@ export function DetailView({
   const streamSrc =
     videoUrl ?? (playing && !playing.startsWith("park://") ? playing : null);
 
+  // 小窗接管中：一旦解析出新的播放地址就同步过去（插件源要等解析完成）。
+  // 这里只能用 streamSrc，不能拿剧集列表里的地址——插件源那是 park:// 标记，
+  // 小窗把它当播放源必然失败，报出来就是「所有线路都试过仍无法播放」。
+  useEffect(() => {
+    if (!detached || !streamSrc || !playingLabel) return;
+    const key = `${streamSrc}::${playingLabel}`;
+    if (floatPushedRef.current === key) return;
+    void detachToFloatingPlayer(streamSrc, playingLabel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detached, streamSrc, playingLabel]);
+
   // 收藏状态（按 源 + 视频 id 判断）
   const [favorited, setFavorited] = useState(false);
   useEffect(() => {
@@ -449,10 +471,10 @@ export function DetailView({
       toast(`已回到上次观看的「${cleanEpisodeLabel(label)}」`, "info");
     }
     // 这部剧已经在小窗里播（比如换源导致详情页重建）：主窗口继续让位，
-    // 把新源里同一集的地址推给小窗，避免出现两个画面。
+    // 由上面的同步 effect 把新源解析出来的同一集地址推给小窗，避免出现两个画面。
     if (floatingPlays(detail.title)) {
       setPlayingLabel(label);
-      void detachToFloatingPlayer(target.url, label);
+      setDetached(true);
       return;
     }
     let cancelled = false;
@@ -494,8 +516,6 @@ export function DetailView({
     clearUpNext();
     // 用户主动选集 → 起播引导与竞速结果都不再覆盖它
     userPickedRef.current = true;
-    // 小窗在播：新一集直接交给小窗，主窗口继续让位，避免出现两个画面
-    if (detachedRef.current) void detachToFloatingPlayer(url, label);
     // 用户主动选集 → 这一集的每条线路都重新给一次机会，竞速结果也重新算
     triedGroupsRef.current = new Set();
     raceKeyRef.current = "";

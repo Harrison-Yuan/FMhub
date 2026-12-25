@@ -409,6 +409,7 @@ export async function setKeepAwake(active: boolean): Promise<void> {
 export interface FloatEpisode {
   label: string;
   url: string;
+  referer?: string;
 }
 
 export interface FloatRequest {
@@ -422,6 +423,8 @@ export interface FloatRequest {
   onTop?: boolean;
   autoNext?: boolean;
   queue?: FloatEpisode[];
+  /** 同一集的其他线路，小窗里放不出来时按顺序换线 */
+  alts?: FloatEpisode[];
 }
 
 /** 打开（或复用）悬浮小窗 */

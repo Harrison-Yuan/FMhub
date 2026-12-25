@@ -22,6 +22,7 @@ import {
   type QualityPref,
 } from "../lib/playerDisplay";
 import { getSetting } from "../lib/store";
+import { diag } from "../lib/diag";
 import { cleanEpisodeLabel } from "../lib/utils";
 import { VideoPlayer } from "./VideoPlayer";
 
@@ -65,17 +66,23 @@ export function FloatingPlayer() {
   const [pinned, setPinned] = useState(() => readFloatPinned());
   const requestRef = useRef<FloatRequest | null>(null);
   requestRef.current = request;
+  // 本集已经试过的备选线路
+  const usedAltsRef = useRef<string[]>([]);
 
   useEffect(() => {
     let alive = true;
     void takeFloatingRequest().then((payload) => {
       if (!alive || !payload?.src) return;
+      usedAltsRef.current = [];
       setRequest(payload);
       setPlayKey((key) => key + 1);
+      diag("float", `小窗起播 ep="${payload.episode}" alts=${payload.alts?.length ?? 0}`);
     });
     const unlisten = onFloatingPlayerLoad((payload) => {
+      usedAltsRef.current = [];
       setRequest(payload);
       setPlayKey((key) => key + 1);
+      diag("float", `小窗换内容 ep="${payload.episode}"`);
     });
     return () => {
       alive = false;
@@ -92,7 +99,26 @@ export function FloatingPlayer() {
     const next: FloatEpisode | undefined =
       index >= 0 ? queue[index + 1] : queue[0];
     if (!next?.url) return;
+    usedAltsRef.current = [];
     setRequest({ ...current, src: next.url, episode: next.label });
+    setPlayKey((key) => key + 1);
+  }, []);
+
+  /** 换线：这条线路放不出来，按主窗口带过来的同集其他线路依次重试 */
+  const handleError = useCallback(() => {
+    const current = requestRef.current;
+    const alts = current?.alts ?? [];
+    if (!current) return;
+    const used = usedAltsRef.current;
+    const next = alts.find((item) => !used.includes(item.url));
+    if (!next?.url) return;
+    usedAltsRef.current = [...used, next.url];
+    diag("float", `本条线路失败，换备选线路起播`);
+    setRequest({
+      ...current,
+      src: next.url,
+      referer: next.referer || current.referer,
+    });
     setPlayKey((key) => key + 1);
   }, []);
 
@@ -160,6 +186,7 @@ export function FloatingPlayer() {
             outroSkip={preferences.outroSkip}
             danmaku={preferences.danmaku}
             onEnded={handleEnded}
+            onError={handleError}
           />
         ) : (
           <p className="fm-float-empty">正在准备小窗播放…</p>

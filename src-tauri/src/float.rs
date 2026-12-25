@@ -62,6 +62,9 @@ pub struct FloatRequest {
     /// 连播队列（只放已经拿到直链的集）
     #[serde(default)]
     pub queue: Vec<FloatEpisode>,
+    /// 同一集的其他线路：小窗里这条放不出来时按顺序换线
+    #[serde(default)]
+    pub alts: Vec<FloatEpisode>,
 }
 
 fn default_top() -> bool {

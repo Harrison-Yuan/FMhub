@@ -183,6 +183,15 @@ export function VideoPlayer({
   const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
   const [tunWarning, setTunWarning] = useState(false);
   const [hasError, setHasError] = useState(false);
+  // 失败现场（类型 / 耗时 / 画面尺寸 / 地址），直接显示在错误遮罩上
+  const [failNote, setFailNote] = useState("");
+  // 新建窗口（悬浮小窗）没有任何用户手势，内核可能拦掉 autoplay：
+  // "play" = 完全没起播，"unmute" = 已静音起播、等用户点一下开声
+  const [gestureMode, setGestureMode] = useState<"play" | "unmute" | null>(
+    null,
+  );
+  const gestureModeRef = useRef<"play" | "unmute" | null>(null);
+  gestureModeRef.current = gestureMode;
   const [retryCount, setRetryCount] = useState(0);
   const [diagPath, setDiagPath] = useState("");
   // Artplayer 就绪计数：用于重新应用画面模式 / 挂载氛围画布
@@ -333,6 +342,30 @@ export function VideoPlayer({
   }, []);
 
   /**
+   * 起播：被 autoplay 策略拦住时先退化成静音起播，再退化成「等一次点击」。
+   * 悬浮小窗是新建窗口、没有用户手势，直接 play() 很可能被内核拒绝；
+   * 这时不能让它去触发首帧超时，否则报出来的是「所有线路都放不出来」。
+   */
+  const tryPlay = useCallback((video: HTMLVideoElement) => {
+    const start = () => video.play();
+    start().catch(() => {
+      if (!video.muted) {
+        video.muted = true;
+        start()
+          .then(() => setGestureMode("unmute"))
+          .catch(() => {
+            video.muted = false;
+            setGestureMode("play");
+          });
+      } else {
+        setGestureMode("play");
+      }
+      window.clearTimeout(stallTimerRef.current);
+      diag("player", "autoplay blocked, waiting for a user gesture");
+    });
+  }, []);
+
+  /**
    * 上报不可恢复的播放失败：同一地址只报一次，
    * 由上层决定「换线路 → 换源」，全部失败时保留错误遮罩供手动重试。
    */
@@ -347,6 +380,17 @@ export function VideoPlayer({
     diag(
       "player",
       `reportError(${reason}): line/source fallback elapsed=${elapsed}ms url=${safeUrl(
+        currentSrcRef.current,
+      )}`,
+    );
+    // 把失败现场直接显示在遮罩上：小窗与主窗口都能一眼看出是超时还是没画面
+    const video = artRef.current?.video as HTMLVideoElement | undefined;
+    const dims =
+      video && video.videoWidth
+        ? `${video.videoWidth}x${video.videoHeight}`
+        : "无画面尺寸";
+    setFailNote(
+      `${reason} · ${(elapsed / 1000).toFixed(1)}s · ${dims} · ${safeUrl(
         currentSrcRef.current,
       )}`,
     );
@@ -566,7 +610,7 @@ export function VideoPlayer({
           }
         }
         outroAtRef.current = plan?.outroAt ?? null;
-        if (autoplay) void video.play().catch(() => undefined);
+        if (autoplay) tryPlay(video);
       };
       if (Number.isFinite(video.duration) && video.duration > 0) {
         void run();
@@ -580,7 +624,7 @@ export function VideoPlayer({
           /* ignore */
         }
       }
-      if (autoplay) void video.play().catch(() => undefined);
+      if (autoplay) tryPlay(video);
       const onMeta = () => {
         video.removeEventListener("loadedmetadata", onMeta);
         const duration =
@@ -607,7 +651,7 @@ export function VideoPlayer({
       };
       video.addEventListener("loadedmetadata", onMeta);
     },
-    [],
+    [tryPlay],
   );
 
   /** 把清晰度偏好应用到 hls.js（自动 = 交给 ABR；其余固定或封顶到目标档） */
@@ -1018,6 +1062,7 @@ export function VideoPlayer({
       art.on("video:playing", () => {
         markAlive();
         isPlayingRef.current = true;
+        setGestureMode((mode) => (mode === "unmute" ? "unmute" : null));
         engageKeepAwake(true);
         scheduleDecodeCheck();
       });
@@ -1204,7 +1249,7 @@ export function VideoPlayer({
         /* ignore */
       }
     }
-    void video.play().catch(() => undefined);
+    tryPlay(video);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resumeSignal, detached]);
 
@@ -1264,6 +1309,8 @@ export function VideoPlayer({
     saveProgress(true);
     switchingRef.current = true;
     setHasError(false);
+    setFailNote("");
+    setGestureMode(null);
     nativeFallbackRef.current = false;
     hlsFallbackRef.current = false;
     currentSrcRef.current = src;
@@ -1282,7 +1329,13 @@ export function VideoPlayer({
     window.clearTimeout(stallTimerRef.current);
     window.clearTimeout(decodeCheckTimerRef.current);
     stallTimerRef.current = window.setTimeout(() => {
-      if (disposedRef.current || firstFrameRef.current) return;
+      if (
+        disposedRef.current ||
+        firstFrameRef.current ||
+        gestureModeRef.current !== null
+      ) {
+        return;
+      }
       console.warn("[player] 首帧超时，交给上层自动换线路/换源");
       diag("watchdog", `first-frame timeout (${STALL_TIMEOUT_MS}ms)`);
       reportError("timeout");
@@ -1355,12 +1408,12 @@ export function VideoPlayer({
         saveProgress(true);
       } else if (wasPlayingRef.current) {
         hlsRef.current?.startLoad(video.currentTime);
-        void video.play().catch(() => undefined);
+        tryPlay(video);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [saveProgress]);
+  }, [saveProgress, tryPlay]);
 
   // ── 播放中看门狗：连续约 15 秒无数据且进度不前进 → 先尝试恢复，仍失败则换线路/换源 ──
   useEffect(() => {
@@ -1585,6 +1638,15 @@ export function VideoPlayer({
           >
             已自动尝试过其他线路，仍未播放成功
           </p>
+          {failNote && (
+            <p
+              className="max-w-[86%] break-all text-center text-[11px]"
+              style={{ color: "rgba(255,255,255,0.38)" }}
+              title="失败类型 · 距起播耗时 · 画面尺寸 · 播放地址"
+            >
+              {failNote}
+            </p>
+          )}
           <button
             onClick={() => {
               setHasError(false);
@@ -1633,6 +1695,27 @@ export function VideoPlayer({
             </p>
           )}
         </div>
+      )}
+      {gestureMode && !hasError && (
+        <button
+          type="button"
+          className="absolute left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 rounded-full px-4 py-2 text-[12.5px] font-medium"
+          style={{
+            background: "rgba(18,18,26,0.9)",
+            border: "1px solid rgba(255,255,255,0.18)",
+            color: "#e5e7eb",
+            boxShadow: "0 12px 30px rgba(0,0,0,0.45)",
+          }}
+          onClick={() => {
+            const video = artRef.current?.video as HTMLVideoElement | undefined;
+            setGestureMode(null);
+            if (!video) return;
+            video.muted = false;
+            video.play().catch(() => undefined);
+          }}
+        >
+          {gestureMode === "unmute" ? "点这里开声" : "点这里继续播放"}
+        </button>
       )}
       <div ref={containerRef} className="relative h-full w-full bg-black" />
     </div>
