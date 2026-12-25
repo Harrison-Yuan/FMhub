@@ -12,6 +12,7 @@ import {
 import { getLastEpisode, recordRecent } from "./lib/store";
 import { isParkSource, parkKey, parkRemoteId, parseParkEpisode } from "./lib/park";
 import { toast, ToastContainer } from "./components/Toast";
+import { DownloadsPanel } from "./components/DownloadsPanel";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { SearchView } from "./components/SearchView";
 import { DetailView } from "./components/DetailView";
@@ -499,6 +500,7 @@ function AppInner() {
         </div>
       )}
 
+      <DownloadsPanel />
       <ToastContainer />
     </>
   );

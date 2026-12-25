@@ -1,0 +1,13 @@
+[package]
+name = "fm-media"
+version = "0.1.0"
+description = "通用媒体播放能力层：分块缓存规范、磁盘块缓存、健康追踪、预取计划与下载队列（无业务、无 UI、无 Tauri 依赖）"
+edition = "2021"
+workspace = "../../src-tauri"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "fs", "io-util", "time", "sync", "macros"] }
+

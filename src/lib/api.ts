@@ -276,6 +276,29 @@ export async function prefetchMedia(
   }
 }
 
+/**
+ * 预取窗口：给定「当前位置还剩多少缓冲 / 线路延迟 / 后面还剩几集」，
+ * 返回该往后预取的集数偏移（1 = 下一集）。
+ *
+ * 阈值与退避都在 `fm_media::prefetch` 里，这里不复制一份规则：
+ * 命令不可用时退回最保守的「只预取下一集」，而不是自己算一个深度。
+ */
+export async function prefetchPlan(
+  bufferMs: number,
+  latencyMs?: number,
+  remaining = 0,
+): Promise<number[]> {
+  try {
+    return await invoke<number[]>("prefetch_plan", {
+      bufferMs: Math.max(0, Math.round(bufferMs)),
+      latencyMs: latencyMs != null && latencyMs > 0 ? Math.round(latencyMs) : null,
+      remaining,
+    });
+  } catch {
+    return remaining > 0 ? [1] : [];
+  }
+}
+
 // ─── 多线路竞速 / 代理统计 ────────────────────────────────────────────────────
 
 export interface MediaLine {
@@ -335,6 +358,7 @@ export interface ProxyStats {
   blocks: CacheStats;
   whole: CacheStats;
   hosts: HostStat[];
+  disk: DiskStats | null;
 }
 
 /** 代理分块缓存与线路健康统计 */
@@ -344,6 +368,170 @@ export async function getProxyStats(): Promise<ProxyStats | null> {
   } catch {
     return null;
   }
+}
+
+// ─── 源健康巡检 ───────────────────────────────────────────────────────────────
+//
+// 判定（连通性 EWMA、连续失败冷却、出片率、四级分级）全在 Rust 侧的
+// fm_media::health::HealthTracker；前端只渲染快照，不再自己算一遍好坏。
+
+export type HealthVerdict = "unknown" | "down" | "shaky" | "healthy";
+
+export interface HealthSnapshot {
+  key: string;
+  ok: number;
+  fail: number;
+  consecutiveFails: number;
+  ewmaMs: number | null;
+  cooling: boolean;
+  verdict: HealthVerdict;
+  /** 出片率：连上之后真拿到内容的比例；没有样本时 null */
+  yieldRate: number | null;
+  probes: number;
+  ageMs: number;
+}
+
+/** 一轮巡检里单个源的结果 */
+export interface SourceProbe {
+  url: string;
+  reachable: boolean;
+  viaProxy: boolean;
+  latencyMs: number;
+  produced: boolean;
+  error: string | null;
+}
+
+export async function sourceHealthReport(): Promise<HealthSnapshot[]> {
+  try {
+    return await invoke<HealthSnapshot[]>("source_health_report");
+  } catch {
+    return [];
+  }
+}
+
+/** 巡检源；不传 urls 就试全部启用源（后端限并发、单源限时） */
+export async function sourceInspect(urls?: string[]): Promise<SourceProbe[]> {
+  return await invoke<SourceProbe[]>("source_inspect", {
+    urls: urls && urls.length > 0 ? urls : null,
+  });
+}
+
+// ─── 离线下载 ─────────────────────────────────────────────────────────────────
+//
+// 队列与退避全在 Rust 侧（fm-media::download 的纯状态机 + 代理的磁盘缓存），
+// 前端只是订阅快照：这样下载不会随页面切换而中断，也不会出现两份进度口径。
+
+export type DownloadState =
+  | "queued"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface DownloadTask {
+  id: string;
+  title: string;
+  episode: string;
+  filename: string;
+  state: DownloadState;
+  total: number;
+  done: number;
+  nextBlock: number;
+  percent: number;
+  attempts: number;
+  error: string | null;
+  retryInMs: number;
+}
+
+export interface DownloadSummary {
+  total: number;
+  active: number;
+  queued: number;
+  completed: number;
+  failed: number;
+  bytesDone: number;
+}
+
+export interface DiskStats {
+  bytes: number;
+  blocks: number;
+  streams: number;
+  completeStreams: number;
+  hits: number;
+  misses: number;
+}
+
+export interface DownloadSnapshot {
+  tasks: DownloadTask[];
+  summary: DownloadSummary;
+  diskEnabled: boolean;
+  disk: DiskStats | null;
+}
+
+const EMPTY_SNAPSHOT: DownloadSnapshot = {
+  tasks: [],
+  summary: { total: 0, active: 0, queued: 0, completed: 0, failed: 0, bytesDone: 0 },
+  diskEnabled: true,
+  disk: null,
+};
+
+/** 加入下载队列；失败时把后端的中文原因抛给调用方显示 */
+export async function downloadAdd(
+  url: string,
+  title: string,
+  episode: string,
+  referer?: string,
+  headers?: Record<string, string>,
+): Promise<DownloadSnapshot> {
+  return await invoke<DownloadSnapshot>("download_add", {
+    url,
+    referer: referer ?? null,
+    hdr: encodeExtraHeaders(headers) ?? null,
+    title,
+    episode,
+  });
+}
+
+export async function downloadList(): Promise<DownloadSnapshot> {
+  try {
+    return await invoke<DownloadSnapshot>("download_list");
+  } catch {
+    return EMPTY_SNAPSHOT;
+  }
+}
+
+export type DownloadAction = "pause" | "resume" | "cancel" | "remove";
+
+export async function downloadControl(
+  id: string,
+  action: DownloadAction,
+): Promise<DownloadSnapshot> {
+  return await invoke<DownloadSnapshot>("download_control", { id, action });
+}
+
+/** 删除任务并释放它占用的磁盘块（正在下载的任务后端会先拒绝） */
+export async function downloadRemove(id: string): Promise<DownloadSnapshot> {
+  return await downloadControl(id, "remove");
+}
+
+export async function downloadClear(): Promise<DownloadSnapshot> {
+  try {
+    return await invoke<DownloadSnapshot>("download_clear");
+  } catch {
+    return EMPTY_SNAPSHOT;
+  }
+}
+
+/** 导出已下完的一集；不传 target 就落到应用数据目录的 downloads 下 */
+export async function downloadExport(
+  id: string,
+  target?: string,
+): Promise<{ path: string; bytes: number }> {
+  return await invoke<{ path: string; bytes: number }>("download_export", {
+    id,
+    target: target ?? null,
+  });
 }
 
 // ─── 清晰度档位 / 片头片尾跳过 ────────────────────────────────────────────────

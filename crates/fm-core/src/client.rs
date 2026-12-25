@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fm_media::health::{HealthConfig, HealthRecord, HealthSnapshot, HealthTracker, Verdict};
+
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36";
 
 /// 证书校验失败时是否允许退回宽松客户端（默认开启，兼容证书异常的采集源）
@@ -169,6 +171,7 @@ pub async fn get_text(api_base: &str, url: &str) -> Result<String, String> {
     }
 
     let mut last_error = String::from("无可用请求通道");
+    let began = Instant::now();
     for (client, channel, permissive) in attempts {
         match fetch_text(client, url).await {
             Ok(text) => {
@@ -180,115 +183,129 @@ pub async fn get_text(api_base: &str, url: &str) -> Result<String, String> {
                     eprintln!("[tls] {} 证书校验失败，已用宽松模式重试成功", api_base);
                 }
                 set_source_proxy(api_base, via_proxy);
-                mark_success(api_base);
+                // 耗时按「用户等了多久」算（含前面失败的通道），这才是真体验
+                mark_success(api_base, began.elapsed().as_millis() as u64);
                 return Ok(text);
             }
             Err(error) => last_error = error,
         }
     }
-    mark_failure(api_base);
+    mark_failure(api_base, began.elapsed().as_millis() as u64);
     Err(last_error)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // 源健康状态
+//
+// 判定本身不在这里：延迟 EWMA、连续失败冷却、出片率与四级判定都由
+// `fm_media::health::HealthTracker` 负责（纯逻辑、可单测、换项目直接搬走）。
+// 本模块只做三件本项目特有的事：喂样本、记「该源必须走系统代理」、
+// 把追踪器快照落进 SQLite 让重启不白观测。
 // ═══════════════════════════════════════════════════════════════════════════════
 
-struct SourceHealth {
-    fail_count: u32,
-    last_attempt: Instant,
-    /// 该源直连不可达、必须经系统代理
-    via_proxy: bool,
+/// 连续失败几次算不可用
+const MAX_FAILURES: u32 = 3;
+/// 多久没有新样本就重新纳入候选（旧版「5 分钟后重试死源」的等价物）
+const RETRY_INTERVAL_SECS: u64 = 300;
+
+fn health_config() -> HealthConfig {
+    HealthConfig {
+        down_after: MAX_FAILURES,
+        stale_ms: RETRY_INTERVAL_SECS * 1_000,
+        ..HealthConfig::default()
+    }
 }
 
-const MAX_FAILURES: u32 = 3;
-const RETRY_INTERVAL_SECS: u64 = 300; // 5 分钟后重试死源
+struct HealthState {
+    tracker: HealthTracker,
+    /// 直连不可达、已验证必须经系统代理的源
+    via_proxy: HashMap<String, bool>,
+}
 
-/// 源健康缓存：连续失败 N 次标记不可用，定期重试恢复
-static HEALTH_CACHE: OnceLock<Mutex<HashMap<String, SourceHealth>>> = OnceLock::new();
+/// 源健康缓存：连通性、延迟、出片率与代理偏好
+static HEALTH_CACHE: OnceLock<Mutex<HealthState>> = OnceLock::new();
 
 fn with_health<F, R>(f: F) -> R
 where
-    F: FnOnce(&mut HashMap<String, SourceHealth>) -> R,
+    F: FnOnce(&mut HealthState) -> R,
 {
-    let cache = HEALTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = HEALTH_CACHE.get_or_init(|| {
+        Mutex::new(HealthState {
+            tracker: HealthTracker::new(health_config()),
+            via_proxy: HashMap::new(),
+        })
+    });
     let mut guard = cache.lock().expect("health cache lock");
-    f(&mut *guard)
+    f(&mut guard)
 }
 
-/// 判断源是否可查询（连续失败 < 3 或已过重试时间）
+/// 判断源是否还可查询：判定为 Down 的源跳过，其余（含没样本的 Unknown）都试
 pub fn is_source_healthy(url: &str) -> bool {
-    with_health(|cache| match cache.get(url) {
-        None => true,
-        Some(h) => {
-            if h.fail_count >= MAX_FAILURES {
-                h.last_attempt.elapsed() > Duration::from_secs(RETRY_INTERVAL_SECS)
-            } else {
-                true
-            }
-        }
-    })
+    with_health(|state| state.tracker.verdict(url, fm_media::mono_now()) != Verdict::Down)
 }
 
 /// 该源此前已验证必须经系统代理
 pub fn prefers_proxy(url: &str) -> bool {
-    with_health(|cache| cache.get(url).map(|h| h.via_proxy).unwrap_or(false))
+    with_health(|state| *state.via_proxy.get(url).unwrap_or(&false))
 }
 
 /// 记录该源是否必须走代理（状态变化时才落盘）
 pub fn set_source_proxy(url: &str, via_proxy: bool) {
-    let changed = with_health(|cache| {
-        let entry = cache.entry(url.to_string()).or_insert(SourceHealth {
-            fail_count: 0,
-            last_attempt: Instant::now(),
-            via_proxy,
-        });
-        let changed = entry.via_proxy != via_proxy;
-        entry.via_proxy = via_proxy;
-        changed
+    let changed = with_health(|state| {
+        let current = state.via_proxy.get(url).copied().unwrap_or(false);
+        if current == via_proxy {
+            return false;
+        }
+        state.via_proxy.insert(url.to_string(), via_proxy);
+        true
     });
     if changed {
         persist_health_cache();
     }
 }
 
-/// 标记源查询成功（重置失败计数，保留代理标记）
-pub fn mark_success(url: &str) {
-    with_health(|cache| {
-        let via_proxy = cache.get(url).map(|h| h.via_proxy).unwrap_or(false);
-        cache.insert(
-            url.to_string(),
-            SourceHealth {
-                fail_count: 0,
-                last_attempt: Instant::now(),
-                via_proxy,
-            },
-        );
+/// 标记源查询成功（附带这次请求的真实耗时，用于延迟 EWMA）
+pub fn mark_success(url: &str, latency_ms: u64) {
+    with_health(|state| {
+        state.tracker.record_probe(url, true, latency_ms, fm_media::mono_now());
     });
     persist_health_cache();
 }
 
-/// 标记源查询失败（递增失败计数）
-pub fn mark_failure(url: &str) {
-    with_health(|cache| {
-        let entry = cache.entry(url.to_string()).or_insert(SourceHealth {
-            fail_count: 0,
-            last_attempt: Instant::now(),
-            via_proxy: false,
-        });
-        entry.fail_count += 1;
-        entry.last_attempt = Instant::now();
-        eprintln!("[health] {} fail_count={}", url, entry.fail_count);
+/// 标记源查询失败（`latency_ms` 是「放弃这一轮之前总共花了多久」，
+/// 慢到超时的源与秒回的源对用户体验完全不同，必须区分开）
+pub fn mark_failure(url: &str, latency_ms: u64) {
+    with_health(|state| {
+        let at = fm_media::mono_now();
+        state.tracker.record_probe(url, false, latency_ms, at);
+        eprintln!("[health] {} 失败（本次耗时 {latency_ms}ms）", url);
     });
     persist_health_cache();
 }
 
-/// 获取源的健康评分（0=不可用/3=可用），用于搜索结果排序
+/// 记一次「连通之后有没有真拿到内容」。
+///
+/// 空结果在协议层是 200 OK，对用户却是「这个源搜不出东西」——
+/// 只看连通性就会把这种空壳源一直当好源用，所以出片率必须单独记账。
+pub fn mark_yield(url: &str, produced: bool) {
+    with_health(|state| state.tracker.record_yield(url, produced, fm_media::mono_now()));
+    persist_health_cache();
+}
+
+/// 源的健康评分（0=不可用 … 3=明确可用），用于搜索结果排序。
+/// 口径就是 `Verdict::rank`，与巡检面板上看到的分级同源。
 pub fn source_health_score(api_url: &str) -> u8 {
-    with_health(|cache| match cache.get(api_url) {
-        Some(h) if h.fail_count == 0 => 3,
-        _ => 0,
-    })
+    with_health(|state| state.tracker.score(api_url, fm_media::mono_now()))
+}
+
+/// 某个源的延迟中位口径（EWMA 毫秒）；没样本时 None
+pub fn source_latency_ms(api_url: &str) -> Option<u64> {
+    with_health(|state| state.tracker.ewma(api_url))
+}
+
+/// 全量健康快照（按择优等级排序），巡检面板直接渲染
+pub fn health_snapshot() -> Vec<HealthSnapshot> {
+    with_health(|state| state.tracker.snapshot(fm_media::mono_now()))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -327,21 +344,27 @@ struct LegacyHealthSnapshot {
 /// 启动时恢复健康状态（从 SQLite；首次运行时尝试导入旧 JSON）
 pub fn load_health_cache() {
     let stored = crate::storage::health_load();
-    let mut count = stored.len();
-    let now = now_secs();
-    with_health(|cache| {
+    let count = stored.len();
+    let at = fm_media::mono_now();
+    with_health(|state| {
         for row in &stored {
-            let age = now.saturating_sub(row.updated_at).max(0) as u64;
-            cache.insert(
-                row.url.clone(),
-                SourceHealth {
-                    fail_count: row.fail_count,
-                    last_attempt: Instant::now()
-                        .checked_sub(Duration::from_secs(age))
-                        .unwrap_or_else(Instant::now),
-                    via_proxy: row.via_proxy,
-                },
-            );
+            // via_proxy 独立于追踪器：它记的是「这个源只能走代理」，不是好坏判定
+            if row.via_proxy {
+                state.via_proxy.insert(row.url.clone(), true);
+            }
+            match row.stats.as_deref().and_then(|raw| serde_json::from_str::<HealthRecord>(raw).ok()) {
+                Some(record) => state.tracker.restore(std::slice::from_ref(&record), at),
+                // 旧版本只存了失败次数：还没过重试窗口的话按次数补几条样本，
+                // 别把已知死源当新源立刻又去撞；过期了就当没证据，重新给机会
+                None => {
+                    let age_secs = now_secs().saturating_sub(row.updated_at).max(0) as u64;
+                    if age_secs < RETRY_INTERVAL_SECS {
+                        for _ in 0..row.fail_count.min(MAX_FAILURES) {
+                            state.tracker.record_probe(&row.url, false, 0, at);
+                        }
+                    }
+                }
+            }
         }
     });
 
@@ -350,24 +373,25 @@ pub fn load_health_cache() {
         if let Some(path) = legacy_health_path() {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Ok(list) = serde_json::from_str::<Vec<LegacyHealthSnapshot>>(&text) {
-                    count = list.len();
-                    with_health(|cache| {
+                    let imported = list.len();
+                    let at = fm_media::mono_now();
+                    with_health(|state| {
                         for item in list {
-                            cache.insert(
-                                item.url,
-                                SourceHealth {
-                                    fail_count: item.fail_count,
-                                    last_attempt: Instant::now()
-                                        .checked_sub(Duration::from_secs(item.ago_secs))
-                                        .unwrap_or_else(Instant::now),
-                                    via_proxy: item.via_proxy,
-                                },
-                            );
+                            if item.via_proxy {
+                                state.via_proxy.insert(item.url.clone(), true);
+                            }
+                            // 太久以前的失败已经不作数了（与 SQLite 分支同一口径）
+                            if item.ago_secs >= RETRY_INTERVAL_SECS {
+                                continue;
+                            }
+                            for _ in 0..item.fail_count.min(MAX_FAILURES) {
+                                state.tracker.record_probe(&item.url, false, 0, at);
+                            }
                         }
                     });
-                    if count > 0 {
+                    if imported > 0 {
                         persist_health_cache();
-                        eprintln!("[health] 已从旧版 JSON 导入 {} 条记录", count);
+                        eprintln!("[health] 已从旧版 JSON 导入 {imported} 条记录");
                     }
                 }
             }
@@ -376,7 +400,7 @@ pub fn load_health_cache() {
     eprintln!("[health] 已恢复 {} 条记录", count);
 }
 
-/// 把当前失效/需代理的源写入数据库（5 秒内最多一次）
+/// 把当前的健康快照写入数据库（5 秒内最多一次）
 fn persist_health_cache() {
     let now = now_secs() as u64;
     let last = LAST_PERSIST.load(Ordering::Relaxed);
@@ -388,89 +412,185 @@ fn persist_health_cache() {
         return;
     }
 
-    let rows = with_health(|cache| {
-        cache
-            .iter()
-            .filter(|(_, health)| health.fail_count >= MAX_FAILURES || health.via_proxy)
-            .map(|(url, health)| crate::storage::HealthRow {
-                url: url.clone(),
-                fail_count: health.fail_count,
-                via_proxy: health.via_proxy,
-                updated_at: now as i64 - health.last_attempt.elapsed().as_secs() as i64,
+    let at = fm_media::mono_now();
+    let rows = with_health(|state| {
+        let HealthState { tracker, via_proxy } = state;
+        let mut rows: Vec<crate::storage::HealthRow> = tracker
+            .dump(at)
+            .into_iter()
+            .map(|record| crate::storage::HealthRow {
+                fail_count: record.consecutive_fails,
+                via_proxy: *via_proxy.get(&record.key).unwrap_or(&false),
+                // age_ms 是「距上次观测过了多久」，换算成 Unix 秒就是这行的时间戳
+                updated_at: now as i64 - (record.age_ms / 1_000) as i64,
+                stats: serde_json::to_string(&record).ok(),
+                url: record.key,
             })
-            .collect::<Vec<_>>()
+            .collect();
+        // 只学到「必须走代理」、还没留下探测记录的源也要保住这个结论
+        for (url, _) in via_proxy.iter().filter(|(_, via)| **via) {
+            if !rows.iter().any(|row| row.url == *url) {
+                rows.push(crate::storage::HealthRow {
+                    url: url.clone(),
+                    fail_count: 0,
+                    via_proxy: true,
+                    updated_at: now as i64,
+                    stats: None,
+                });
+            }
+        }
+        rows
     });
     crate::storage::health_save(&rows);
 }
 
-/// 后台探活：对失效或代理源做一次轻量请求，恢复可达性判定。
+// ── 源巡检 ────────────────────────────────────────────────────────────────────
+
+/// 一次巡检最多同时问几个源。源是几十个 HTTP 请求一起发的量，不设上限会
+/// 把上行瞬间占满，正在播放的那路跟着卡；也不设成一个一个来，那样几十源要跑几分钟
+const INSPECT_CONCURRENCY: usize = 6;
+/// 单个源的探测预算：超时即算不可达，不再等它后面的通道
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 一个源的一轮巡检结果
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceProbe {
+    pub url: String,
+    /// 能不能连通并拿到合法响应
+    pub reachable: bool,
+    /// 是否只有经系统代理才通
+    pub via_proxy: bool,
+    /// 这一轮的往返耗时（失败时为放弃前的总耗时）
+    pub latency_ms: u64,
+    /// 连通之后有没有真给出条目 —— 出片率的样本
+    pub produced: bool,
+    pub error: Option<String>,
+}
+
+/// 轻量清单地址：只要第一页几条，够判断连通性与出片即可
+fn probe_url(api_base: &str) -> String {
+    format!(
+        "{api_base}{}ac=list&pg=1&pagesize=8",
+        if api_base.contains('?') { "&" } else { "?" }
+    )
+}
+
+/// 清单里有没有真条目。
 ///
-/// 先试直连（可能是临时抖动或被墙恢复），失败再试代理；
-/// 两边都失败就只刷新时间戳，避免每轮都立刻重试。
-pub async fn recheck_unhealthy() {
-    let targets: Vec<String> = with_health(|cache| {
-        cache
+/// 注意「HTTP 200 但 list 为空」在采集源里非常常见（源还活着但该片库下架了），
+/// 光看状态码会一直把这种空壳源当好源，所以出片必须单独判。
+fn list_is_populated(text: &str) -> bool {
+    serde_json::from_str::<crate::models::AppleCmsResponse>(text)
+        .ok()
+        .and_then(|parsed| parsed.list)
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// 巡检一批源：并发受限，结果直接喂回健康追踪器。
+///
+/// 每个源依次试「直连严格 → 直连宽松 → 代理严格 → 代理宽松」，
+/// 通到哪一路就记下通道，供后续请求直接用已验证的通道。
+pub async fn inspect_sources(urls: &[String]) -> Vec<SourceProbe> {
+    use futures::StreamExt;
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let allow_insecure = allow_insecure_tls();
+    let proxy = source_proxy_clients();
+    let mut candidates: Vec<(&reqwest::Client, bool)> = vec![(&CLIENT, false)];
+    if allow_insecure {
+        candidates.push((&CLIENT_INSECURE, false));
+    }
+    if let Some(p) = proxy {
+        candidates.push((&p.strict, true));
+        if allow_insecure {
+            candidates.push((&p.insecure, true));
+        }
+    }
+
+    let outcomes = futures::stream::iter(urls.iter().cloned().map(|url| {
+        let clients = candidates
             .iter()
-            .filter(|(_, health)| health.fail_count >= MAX_FAILURES || health.via_proxy)
-            .map(|(url, _)| url.clone())
-            .collect()
-    });
+            .map(|(client, via)| (*client as &reqwest::Client, *via))
+            .collect::<Vec<_>>();
+        async move {
+            let began = Instant::now();
+            let probe = probe_url(&url);
+            let mut last_error = None;
+            for (client, via_proxy) in clients {
+                match client.get(&probe).timeout(PROBE_TIMEOUT).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let text = resp.text().await.unwrap_or_default();
+                        return SourceProbe {
+                            url,
+                            reachable: true,
+                            via_proxy,
+                            latency_ms: began.elapsed().as_millis() as u64,
+                            produced: list_is_populated(&text),
+                            error: None,
+                        };
+                    }
+                    Ok(resp) => last_error = Some(format!("HTTP {}", resp.status())),
+                    Err(error) => last_error = Some(error.to_string()),
+                }
+            }
+            SourceProbe {
+                reachable: false,
+                via_proxy: false,
+                latency_ms: began.elapsed().as_millis() as u64,
+                produced: false,
+                error: last_error,
+                url,
+            }
+        }
+    }))
+    .buffer_unordered(INSPECT_CONCURRENCY)
+    .collect::<Vec<SourceProbe>>()
+    .await;
+
+    // 异步期间不持锁：跑完再统一回填，避免几十个源的往返把健康锁按住不放
+    for probe in &outcomes {
+        if probe.reachable {
+            set_source_proxy(&probe.url, probe.via_proxy);
+            mark_success(&probe.url, probe.latency_ms);
+            mark_yield(&probe.url, probe.produced);
+        } else {
+            mark_failure(&probe.url, probe.latency_ms);
+        }
+    }
+    persist_health_cache();
+    outcomes
+}
+
+/// 该巡检哪些源：判定失效的、以及学到必须走代理的
+pub fn unhealthy_targets() -> Vec<String> {
+    let at = fm_media::mono_now();
+    with_health(|state| {
+        let HealthState { tracker, via_proxy } = state;
+        let mut targets: Vec<String> = tracker
+            .snapshot(at)
+            .into_iter()
+            .filter(|row| row.verdict == Verdict::Down)
+            .map(|row| row.key)
+            .collect();
+        for url in via_proxy.keys() {
+            if !targets.iter().any(|known| known == url) {
+                targets.push(url.clone());
+            }
+        }
+        targets
+    })
+}
+
+/// 后台探活：只巡检已知失效或必须走代理的源，恢复可达性判定
+pub async fn recheck_unhealthy() {
+    let targets = unhealthy_targets();
     if targets.is_empty() {
         return;
     }
     eprintln!("[health] 探活 {} 个源", targets.len());
-
-    let allow_insecure = allow_insecure_tls();
-    let probes = targets.into_iter().map(|url| {
-        let probe = format!(
-            "{}{}ac=list&pg=1&pagesize=1",
-            url,
-            if url.contains('?') { "&" } else { "?" }
-        );
-        async move {
-            // 直连（严格 → 宽松）
-            if probe_ok(&CLIENT, &probe).await {
-                return (url, Some(false));
-            }
-            if allow_insecure && probe_ok(&CLIENT_INSECURE, &probe).await {
-                return (url, Some(false));
-            }
-            // 代理（严格 → 宽松）
-            if let Some(proxy) = source_proxy_clients() {
-                if probe_ok(&proxy.strict, &probe).await {
-                    return (url, Some(true));
-                }
-                if allow_insecure && probe_ok(&proxy.insecure, &probe).await {
-                    return (url, Some(true));
-                }
-            }
-            (url, None)
-        }
-    });
-    for (url, result) in futures::future::join_all(probes).await {
-        match result {
-            Some(via_proxy) => {
-                eprintln!(
-                    "[health] {} 恢复可用{}",
-                    url,
-                    if via_proxy { "（经代理）" } else { "" }
-                );
-                set_source_proxy(&url, via_proxy);
-                mark_success(&url);
-            }
-            None => with_health(|cache| {
-                if let Some(health) = cache.get_mut(&url) {
-                    health.last_attempt = Instant::now();
-                }
-            }),
-        }
-    }
-    persist_health_cache();
-}
-
-async fn probe_ok(client: &reqwest::Client, url: &str) -> bool {
-    matches!(
-        client.get(url).timeout(Duration::from_secs(10)).send().await,
-        Ok(resp) if resp.status().is_success()
-    )
+    let outcomes = inspect_sources(&targets).await;
+    let back = outcomes.iter().filter(|probe| probe.reachable).count();
+    eprintln!("[health] 探活完成：{back}/{} 恢复可用", outcomes.len());
 }

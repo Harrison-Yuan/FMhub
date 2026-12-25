@@ -165,7 +165,7 @@ async fn fetch_block(
     total: Option<u64>,
 ) -> Option<(Vec<u8>, u64, bool, String)> {
     let (start, end) = match total {
-        Some(total) if total > 0 => block_span(index, total),
+        Some(total) if total > 0 => block_span(index, total)?,
         _ => {
             let first = index as u64 * BLOCK_SIZE as u64;
             (first, first + BLOCK_SIZE as u64 - 1)
@@ -187,7 +187,7 @@ async fn fetch_block(
     let status = resp.status().as_u16();
     if status == 416 {
         // 缓存里的总长度已不可信（文件变更），作废该流的元信息
-        cache::invalidate(stream);
+        cache::invalidate(stream).await;
         return None;
     }
     if status != 206 {
@@ -215,7 +215,7 @@ async fn serve_range_from_cache(
     request_range: &str,
 ) -> bool {
     let stream = stream_key(target_url, referer_header, hdr_b64);
-    let mut meta = match meta_get(&stream) {
+    let mut meta = match meta_get(&stream).await {
         Some(meta) if meta.accept_ranges && meta.total > 0 && meta.total <= BLOCK_MAX_FILE => meta,
         Some(_) => return false,
         None => {
@@ -231,14 +231,14 @@ async fn serve_range_from_cache(
             }
             match fetch_block(&stream, target_url, referer_header, extra_headers, 0, None).await {
                 Some((bytes, total, _, content_type)) if total > 0 && total <= BLOCK_MAX_FILE => {
-                    block_put(&stream, 0, bytes);
+                    block_put(&stream, 0, bytes).await;
                     let meta = BlockMeta {
                         total,
                         accept_ranges: true,
                         content_type,
                         at: Instant::now(),
                     };
-                    meta_put(&stream, meta.clone());
+                    meta_put(&stream, meta.clone()).await;
                     meta
                 }
                 _ => return false,
@@ -255,7 +255,7 @@ async fn serve_range_from_cache(
         return false;
     }
     for index in first..=last {
-        if block_get(&stream, index).is_some() {
+        if block_get(&stream, index).await.is_some() {
             continue;
         }
         let Some((bytes, total, _, content_type)) = fetch_block(
@@ -272,19 +272,21 @@ async fn serve_range_from_cache(
         };
         // 上游报告的总长度变化（换线路/重编码）：旧块不再可信
         if total != meta.total {
-            cache::invalidate(&stream);
+            cache::invalidate(&stream).await;
             meta = BlockMeta { total, accept_ranges: true, content_type, at: Instant::now() };
-            meta_put(&stream, meta.clone());
+            meta_put(&stream, meta.clone()).await;
         }
-        block_put(&stream, index, bytes);
+        block_put(&stream, index, bytes).await;
     }
 
     let mut body: Vec<u8> = Vec::with_capacity((end - start + 1) as usize);
     for index in first..=last {
-        let Some(bytes) = block_get(&stream, index) else {
+        let Some(bytes) = block_get(&stream, index).await else {
             return false;
         };
-        let (block_start, block_end) = block_span(index, meta.total);
+        let Some((block_start, block_end)) = block_span(index, meta.total) else {
+            return false;
+        };
         let from = start.max(block_start) - block_start;
         let to = end.min(block_end) - block_start;
         let Some(slice) = bytes.get(from as usize..=to as usize) else {
@@ -1006,14 +1008,57 @@ pub async fn prefetch_media(
             origin
         });
     let hdr = hdr.filter(|value| !value.trim().is_empty());
+    // 台账放在后端而不是前端 ref 里：主窗口、小窗、切页面前后的预取请求
+    // 才会共享同一份「已经预取过 / 正在退避」的结论，不会重复回源
+    static PREFETCH_LEDGER: OnceLock<TokioMutex<fm_media::prefetch::PrefetchLedger>> =
+        OnceLock::new();
+    let ledger =
+        PREFETCH_LEDGER.get_or_init(|| TokioMutex::new(fm_media::prefetch::PrefetchLedger::default()));
+    let target = fm_media::prefetch::PrefetchTarget {
+        url: url.clone(),
+        referer: referer.clone(),
+        hdr: hdr.clone(),
+        kind: if m3u8::looks_like_m3u8(&url) {
+            fm_media::prefetch::PrefetchKind::Manifest
+        } else {
+            fm_media::prefetch::PrefetchKind::FirstBlock
+        },
+        offset: 0,
+    };
+    let key = fm_media::prefetch::PrefetchLedger::key(&target);
+    {
+        // 判定完就放锁：预取本身要发好几个请求，别把台账按住
+        let guard = ledger.lock().await;
+        if !guard.should_try(&key, fm_media::mono_now()) {
+            return false;
+        }
+    }
     let extra_headers = hdr
         .as_deref()
         .map(decode_extra_headers)
         .unwrap_or_default();
-    let warmed =
-        prefetch_media_inner(&url, &referer, hdr.as_deref(), &extra_headers).await;
+    let warmed = prefetch_media_inner(&url, &referer, hdr.as_deref(), &extra_headers).await;
+    ledger
+        .lock()
+        .await
+        .record(&key, warmed, fm_media::mono_now());
     eprintln!("[prefetch] done: {url} (warmed={warmed})");
     warmed
+}
+
+/// 预取窗口：给定「当前还剩多少缓冲 / 线路延迟 / 后面还剩几集」，
+/// 该往后进几集。策略与退避台账都在 `fm_media::prefetch`，前端只照结果办事。
+pub fn prefetch_plan(
+    buffer_ms: u64,
+    latency_ms: Option<u64>,
+    remaining: usize,
+) -> Vec<usize> {
+    fm_media::prefetch::plan(
+        buffer_ms,
+        latency_ms,
+        remaining,
+        &fm_media::prefetch::PrefetchConfig::default(),
+    )
 }
 
 async fn fetch_text(
@@ -1130,7 +1175,7 @@ async fn warm_first_block(
         return false;
     }
     let stream = stream_key(url, referer, hdr);
-    if cache::meta_get(&stream).is_some() {
+    if cache::meta_get(&stream).await.is_some() {
         return true;
     }
     let Some((bytes, total, _, content_type)) =
@@ -1141,11 +1186,12 @@ async fn warm_first_block(
     if total == 0 || total > BLOCK_MAX_FILE {
         return false;
     }
-    block_put(&stream, 0, bytes);
+    block_put(&stream, 0, bytes).await;
     cache::meta_put(
         &stream,
         BlockMeta { total, accept_ranges: true, content_type, at: Instant::now() },
-    );
+    )
+    .await;
     true
 }
 
@@ -1260,6 +1306,8 @@ pub struct ProxyStats {
     pub blocks: cache::CacheStats,
     pub whole: cache::CacheStats,
     pub hosts: Vec<HostSnapshot>,
+    /// 磁盘层统计（未启用磁盘缓存时为 null）
+    pub disk: Option<fm_media::disk::DiskStats>,
 }
 
 /// 探测一条线路是否可用：HEAD 优先，退化为 Range 首字节 GET。
@@ -1416,8 +1464,21 @@ pub fn stats() -> ProxyStats {
         blocks: cache::block_stats(),
         whole: cache::whole_stats(),
         hosts: race::snapshot(),
+        disk: cache::disk_stats(),
     }
 }
+
+/// 开启分块磁盘缓存（内存层之后的第二层）。
+///
+/// 有了它，「看到哪缓存到哪」不再随进程结束而消失，离线下载也才有地方落盘。
+/// 目录不可用时只记一条日志、继续纯内存运行 —— 缓存是加速手段，不该成为启动前提。
+pub async fn init_disk_cache(root: std::path::PathBuf, max_bytes: u64) -> bool {
+    cache::init_disk(root, max_bytes).await
+}
+
+// ── 离线下载（复用同一套分块磁盘缓存）───────────────────────────────────────
+
+pub mod download;
 
 
 #[cfg(test)]

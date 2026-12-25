@@ -4,7 +4,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-function isTauri(): boolean {
+/** 是否跑在桌面端 Tauri 里（浏览器构建下为 false） */
+export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 

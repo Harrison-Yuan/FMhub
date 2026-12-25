@@ -2,11 +2,13 @@ import { useState, useEffect, useRef } from "react";
 import { VideoPlayer } from "./VideoPlayer";
 import { EpisodeGrid } from "./EpisodeGrid";
 import {
+  downloadAdd,
   encodeExtraHeaders,
   fetchStoredProgress,
   persistProgress,
   playbackLinePlan,
   prefetchMedia,
+  prefetchPlan,
   raceMediaLines,
 } from "../lib/api";
 import {
@@ -46,7 +48,7 @@ import {
 } from "../lib/store";
 import { ProxiedImg } from "./ProxiedImg";
 import { toast } from "./Toast";
-import { diag, safeUrl } from "../lib/diag";
+import { diag, isTauri, safeUrl } from "../lib/diag";
 
 /** 片头/片尾跳过秒数上限（与 fm-core::playback::SERIES_SKIP_MAX_SECONDS 对齐） */
 const SKIP_MAX_SECONDS = 600;
@@ -115,10 +117,8 @@ export function DetailView({
   const [playingLabel, setPlayingLabel] = useState<string>("");
   const [playKey, setPlayKey] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const prefetchedRef = useRef<Set<string>>(new Set());
-  // 预取失败退避：坏节点不要每集都撞一次
-  const prefetchFailedAtRef = useRef<Map<string, number>>(new Map());
-  const PREFETCH_RETRY_MS = 15_000;
+  /** 预取窗口复查间隔：水位与剩余集数都会随播放变化 */
+  const PREFETCH_TICK_MS = 15_000;
   // 竞速得到的线路顺序（下标即分组序号），失败换线时优先按它选
   const lineOrderRef = useRef<number[]>([]);
   const raceKeyRef = useRef("");
@@ -259,6 +259,10 @@ export function DetailView({
   const [detached, setDetached] = useState(false);
   const [resumeSignal, setResumeSignal] = useState(0);
   const positionRef = useRef(0);
+  /** 当前位置之后还缓冲了多少秒（播放器持续写入），预取窗口按它决定深度 */
+  const bufferRef = useRef(0);
+  /** 起播前竞速得到的线路延迟；没竞速过就是 0（视为不慢） */
+  const lineLatencyRef = useRef(0);
   const floatSupported = useRef(supportsFloatingPlayer());
   // 已经推给小窗的内容（地址 + 集），避免同一份反复重推导致小窗从头加载
   const floatPushedRef = useRef("");
@@ -448,6 +452,7 @@ export function DetailView({
     const best = ranks.find((rank) => rank.ok);
     const chosen = best ? pool[best.index] : undefined;
     const bestMs = best?.latencyMs ?? 0;
+    lineLatencyRef.current = bestMs;
     if (!chosen || chosen.group === fallback.group) return fallback;
     const faster = !!mine?.ok && bestMs + 120 < mine.latencyMs;
     if (!faster && mine?.ok) return fallback;
@@ -649,6 +654,24 @@ export function DetailView({
     fallingBackRef.current = false;
   };
 
+  // 离线下载：只把「地址 + Referer + 鉴权头」交给后端，进度由事件推回来。
+  // 落盘用的是代理自己的分块缓存，所以下完的这集再点播放就是纯本地读取。
+  const queueDownload = async () => {
+    if (!streamSrc || !playingLabel) return;
+    try {
+      await downloadAdd(
+        streamSrc,
+        detail.title,
+        playingLabel,
+        videoReferer,
+        videoHeaders,
+      );
+      toast("已加入下载队列，左下角可看进度", "success");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  };
+
   // Alt + ←/→ 切集（裸方向键被 Artplayer 用于快进/音量，避免冲突）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -673,31 +696,49 @@ export function DetailView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 当前集开始后，后台预热下一集清单与首批分片（失败 15 秒内不重试同一个地址）
+  /**
+   * 预取窗口：当前集开播后，按「还剩多少缓冲 + 线路延迟」决定往后预热几集。
+   *
+   * 深度阈值、已预取台账与失败退避全在后端（`fm_media::prefetch`），
+   * 所以这里可以每个周期照常问一遍，重复地址后端自己会跳过；
+   * 缓冲快见底时后端直接返回空列表，带宽优先留给正在播的这一集。
+   */
   useEffect(() => {
     if (!playingLabel || episodes.length === 0) return;
-    const index = episodes.findIndex((episode) => episode.label === playingLabel);
-    const next = index >= 0 ? episodes[index + 1] : undefined;
-    // 插件源的播放地址需按集解析，交给播放时按需获取，不做列表预取
-    if (!next?.url || next.url.startsWith("park://")) return;
-    if (next.url === playing || prefetchedRef.current.has(next.url)) return;
-    const failedAt = prefetchFailedAtRef.current.get(next.url);
-    if (failedAt && Date.now() - failedAt < PREFETCH_RETRY_MS) return;
-    let referer: string | undefined;
-    try {
-      referer = new URL(next.url).origin + "/";
-    } catch {
-      referer = undefined;
-    }
-    void prefetchMedia(next.url, referer, videoHeaders).then((warmed) => {
-      if (warmed) {
-        prefetchedRef.current.add(next.url);
-        prefetchFailedAtRef.current.delete(next.url);
-        return;
+    const at = episodes.findIndex((episode) => episode.label === playingLabel);
+    if (at < 0) return;
+    let cancelled = false;
+
+    const pump = async () => {
+      const offsets = await prefetchPlan(
+        bufferRef.current * 1000,
+        lineLatencyRef.current > 0 ? lineLatencyRef.current : undefined,
+        episodes.length - at - 1,
+      );
+      for (const offset of offsets) {
+        if (cancelled) return;
+        const target = episodes[at + offset];
+        // 插件源的播放地址需按集解析，交给播放时按需获取，不做列表预取
+        if (!target?.url || target.url.startsWith("park://")) continue;
+        if (target.url === playing) continue;
+        let referer: string | undefined;
+        try {
+          referer = new URL(target.url).origin + "/";
+        } catch {
+          referer = undefined;
+        }
+        await prefetchMedia(target.url, referer, videoHeaders);
       }
-      prefetchFailedAtRef.current.set(next.url, Date.now());
-      diag("prefetch", `下一集预热失败，${PREFETCH_RETRY_MS / 1000}s 内不再重试`);
-    });
+    };
+
+    void pump();
+    // 水位随时间变化：养够了缓冲才值得往后多探一集，所以定时复查一次
+    const timer = window.setInterval(() => void pump(), PREFETCH_TICK_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodes, playingLabel, playing, videoHeaders]);
 
   const handleSourceChange = (index: number) => {
@@ -781,6 +822,7 @@ export function DetailView({
                   detached={detached}
                   resumeSignal={resumeSignal}
                   positionRef={positionRef}
+                  bufferRef={bufferRef}
                   onEnded={handleEnded}
                   onError={(reason) => void handleError(reason)}
                   onRetry={handleRetry}
@@ -1049,6 +1091,21 @@ export function DetailView({
                     }
                   >
                     小窗
+                  </button>
+                )}
+                {isTauri() && (
+                  <button
+                    type="button"
+                    className="fm-player-tool-btn"
+                    onClick={() => void queueDownload()}
+                    disabled={!streamSrc || !playingLabel}
+                    title={
+                      !streamSrc
+                        ? "等这一集解析出播放地址后才能下载"
+                        : "把这集存到本地磁盘：边看边缓存，下完可以导出成文件、断网也能看"
+                    }
+                  >
+                    下载
                   </button>
                 )}
                 <button

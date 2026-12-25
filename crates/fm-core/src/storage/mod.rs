@@ -39,6 +39,10 @@ pub use sources::*;
 /// 版本化迁移脚本：下标 + 1 即版本号（PRAGMA user_version）
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("migrations/0001_init.sql")),
+    (
+        "0002_health_stats",
+        include_str!("migrations/0002_health_stats.sql"),
+    ),
 ];
 
 static DB: OnceLock<Mutex<Connection>> = OnceLock::new();

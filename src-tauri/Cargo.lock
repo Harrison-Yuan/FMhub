@@ -238,6 +238,7 @@ dependencies = [
  "base64 0.22.1",
  "encoding_rs",
  "fm-core",
+ "fm-media",
  "futures",
  "getrandom 0.4.3",
  "reqwest 0.12.28",
@@ -1118,6 +1119,7 @@ dependencies = [
 name = "fm-core"
 version = "0.1.0"
 dependencies = [
+ "fm-media",
  "futures",
  "hex",
  "quick-xml 0.36.2",
@@ -1130,6 +1132,16 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "fm-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

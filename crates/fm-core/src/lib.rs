@@ -9,6 +9,7 @@
 pub mod categories;
 pub mod client;
 pub mod danmaku;
+pub mod danmaku_match;
 pub mod detail;
 pub mod diagnostics;
 pub mod mapping;

@@ -283,6 +283,17 @@ async fn prefetch_media(
     proxy::prefetch_media(url, referer, hdr).await
 }
 
+/// 预取窗口：给定剩余缓冲、线路延迟与后面还剩几集，返回该往后预取的集数偏移。
+/// 策略在 `fm_media::prefetch`，前端只按结果决定预取几集
+#[tauri::command]
+fn prefetch_plan(
+    buffer_ms: u64,
+    latency_ms: Option<u64>,
+    remaining: usize,
+) -> Vec<usize> {
+    proxy::prefetch_plan(buffer_ms, latency_ms, remaining)
+}
+
 /// 多线路竞速：并发探测同一集的候选线路，返回按可用性/延迟排序的下标
 #[tauri::command]
 async fn race_media_lines(
@@ -455,6 +466,28 @@ async fn sources_reload() -> usize {
     sources::collect_sources().await.len()
 }
 
+/// 当前健康快照：判定分级、延迟 EWMA、出片率。
+/// 判定口径全在 `fm_media::health`，这里只是把快照丢给前端画徽标
+#[tauri::command]
+fn source_health_report() -> Vec<fm_media::health::HealthSnapshot> {
+    client::health_snapshot()
+}
+
+/// 巡检源：不传 urls 就试一遍全部启用源。并发与超时都在核心层兜住，
+/// 前端只管点一下、等结果
+#[tauri::command]
+async fn source_inspect(urls: Option<Vec<String>>) -> Vec<client::SourceProbe> {
+    let targets = match urls {
+        Some(list) if !list.is_empty() => list,
+        _ => sources::collect_sources()
+            .await
+            .iter()
+            .map(|source| source.url.clone())
+            .collect(),
+    };
+    client::inspect_sources(&targets).await
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // 诊断日志
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -503,6 +536,20 @@ pub fn run() {
             }
             // 健康状态从磁盘恢复：重启后直接跳过已知死源
             client::load_health_cache();
+            // 分块磁盘缓存：看完的窗口重启还在，也是离线下载的存储底座。
+            // 配额可在设置里调（disk_cache_mb，默认 4 GiB），失败只降级不报错
+            let cache_dir = db_path.clone().map(|path| path.with_file_name("media-cache"));
+            tauri::async_runtime::spawn(async move {
+                let Some(root) = cache_dir else { return };
+                let mb = storage::settings_all()
+                    .get("disk_cache_mb")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(4096)
+                    .clamp(256, 65_536);
+                if proxy::init_disk_cache(root, mb * 1024 * 1024).await {
+                    eprintln!("[cache] 磁盘分块缓存已启用（配额 {mb} MB）");
+                }
+            });
             // 启动本地视频代理（非阻塞）
             tauri::async_runtime::spawn(async {
                 let _ = proxy::start().await;
@@ -538,8 +585,14 @@ pub fn run() {
             get_proxy_port,
             get_proxy_info,
             prefetch_media,
+            prefetch_plan,
             race_media_lines,
             proxy_stats,
+            proxy::download::download_add,
+            proxy::download::download_list,
+            proxy::download::download_control,
+            proxy::download::download_clear,
+            proxy::download::download_export,
             set_keep_awake,
             float::float_open,
             float::float_close,
@@ -566,6 +619,8 @@ pub fn run() {
             tvbox_remove,
             tvbox_set_enabled,
             sources_reload,
+            source_health_report,
+            source_inspect,
             diag_log,
             export_diagnostics,
             park::park_list_sources,

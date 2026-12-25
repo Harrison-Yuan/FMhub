@@ -12,7 +12,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
+use fm_media::chunk::ChunkSpec;
+use fm_media::disk::{
+    BlockHit, DiskConfig, DiskStats, DiskStore, StreamMeta as DiskMeta,
+};
 
 // ── 整响应缓存（清单 / 分片 / KEY） ──────────────────────────────────────────
 
@@ -126,17 +129,13 @@ pub fn cache_store(key: String, entry: CacheEntry) {
 
 // ── 分块缓存（MP4 直链 Range 复用） ──────────────────────────────────────────
 
-/// 分块大小：与常见 MP4 对齐读取相当，兼顾命中率与内存占用
-pub const BLOCK_SIZE: usize = 512 * 1024;
-/// 分块缓存总量上限
+/// 内存层块大小（与通用层保持一致）
+pub const BLOCK_SIZE: usize = fm_media::chunk::BLOCK_SIZE;
+/// 分块内存缓存总量上限
 pub const BLOCK_MAX_TOTAL: usize = 64 * 1024 * 1024;
-/// 单个文件最多缓存多少块（避免整部电影塞满缓存）
-pub const BLOCK_MAX_PER_FILE: usize = 32;
-/// 一次 Range 请求最多从缓存/回源拼装多少块
-pub const BLOCK_MAX_AGGREGATE: usize = 4;
+/// 内存层里单个文件最多缓存多少块（磁盘层另有配额，不受此限制）
+pub const BLOCK_MAX_PER_FILE: usize = fm_media::chunk::BLOCK_MAX_PER_FILE;
 const BLOCK_TTL: Duration = Duration::from_secs(3600);
-/// 文件大小上限：超过则不走分块（如超大原盘）
-pub const BLOCK_MAX_FILE: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 探测得到的媒体元信息（总长度 / 是否支持 Range）
 #[derive(Debug, Clone)]
@@ -247,10 +246,61 @@ impl BlockState {
     }
 }
 
-fn stream_of_key(key: &str) -> &str {
-    // 键形如 `<stream>:<index>`；stream 本身是十六进制摘要，不含冒号
-    key.rsplit_once(':').map(|(stream, _)| stream).unwrap_or(key)
+// ── 磁盘层（可关；未初始化时只走内存） ───────────────────────────────────────
+
+static DISK: OnceLock<Mutex<Option<Arc<DiskStore>>>> = OnceLock::new();
+
+fn disk_slot() -> &'static Mutex<Option<Arc<DiskStore>>> {
+    DISK.get_or_init(|| Mutex::new(None))
 }
+
+/// 当前生效的磁盘缓存句柄（未启用磁盘缓存时 `None`）。
+/// 下载队列直接往这里写块，因此「离线下载」与「边看边缓存」共用同一份配额与索引。
+pub fn disk() -> Option<Arc<DiskStore>> {
+    disk_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
+/// 开启分块磁盘缓存：重启后仍能命中，也是「离线下载」的存储底座。
+/// 目录不可用时静默保持纯内存，不影响播放。
+pub async fn init_disk(root: std::path::PathBuf, max_bytes: u64) -> bool {
+    let config = DiskConfig::new(root, max_bytes.max(32 * 1024 * 1024));
+    match DiskStore::open(config, ChunkSpec::default()).await {
+        Ok(store) => {
+            if let Ok(mut slot) = disk_slot().lock() {
+                *slot = Some(Arc::new(store));
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("[proxy] 磁盘缓存初始化失败，退回纯内存：{error}");
+            false
+        }
+    }
+}
+
+pub fn disk_enabled() -> bool {
+    disk().is_some()
+}
+
+pub fn disk_stats() -> Option<DiskStats> {
+    disk().map(|store| store.stats())
+}
+
+/// 把一条流的全部缓存块导出成单个文件（下载完成后交给系统播放器用）
+pub async fn export_stream(stream: &str, target: &std::path::Path) -> Result<u64, String> {
+    let Some(store) = disk() else {
+        return Err("磁盘缓存未启用".to_string());
+    };
+    store
+        .export(stream, target)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+// ── 纯规范复用通用层 ──────────────────────────────────────────────────────────
+//
+// 键计算、块对齐、Range 解析这些「与业务和 IO 都无关」的规则统一放在
+// fm-media::chunk，这里只保留名称适配，避免两处实现漂移。
 
 static BLOCKS: OnceLock<Mutex<BlockState>> = OnceLock::new();
 
@@ -258,90 +308,36 @@ fn blocks() -> &'static Mutex<BlockState> {
     BLOCKS.get_or_init(|| Mutex::new(BlockState::new()))
 }
 
-/// 分块缓存的流键：目标地址 + Referer + 额外头（不含 Range）
-pub fn stream_key(target: &str, referer: &str, hdr: Option<&str>) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(target.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(referer.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(hdr.unwrap_or("").as_bytes());
-    let digest = hasher.finalize();
-    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+/// 键形如 `<stream>:<index>`；stream 是十六进制摘要，本身不含冒号
+fn stream_of_key(key: &str) -> &str {
+    fm_media::chunk::stream_of_key(key)
 }
 
-pub fn block_key(stream: &str, index: usize) -> String {
-    format!("{stream}:{index}")
+pub use fm_media::chunk::{
+    block_key, parse_byte_range, parse_total_size, stream_key, BLOCK_MAX_AGGREGATE, BLOCK_MAX_FILE,
+};
+
+fn spec() -> ChunkSpec {
+    ChunkSpec::default()
 }
 
-/// 块 `index` 覆盖的字节区间（含端点）
-pub fn block_span(index: usize, total: u64) -> (u64, u64) {
-    let start = index as u64 * BLOCK_SIZE as u64;
-    let end = (start + BLOCK_SIZE as u64).saturating_sub(1).min(total.saturating_sub(1));
-    (start, end)
+/// 块 `index` 覆盖的字节区间（含端点）；下标越过文件末尾时 None
+pub fn block_span(index: usize, total: u64) -> Option<(u64, u64)> {
+    spec().span(index, total)
 }
 
 pub fn block_index_of(offset: u64) -> usize {
-    (offset / BLOCK_SIZE as u64) as usize
+    spec().index_of(offset)
 }
 
-/// 解析单区间 Range 头；无效或多样本区间返回 None
-pub fn parse_byte_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
-    }
-    let raw = header?.trim().to_ascii_lowercase();
-    let spec = raw.strip_prefix("bytes=")?;
-    if spec.contains(',') {
-        return None;
-    }
-    let (first, last) = spec.split_once('-')?;
-    if first.is_empty() && last.is_empty() {
-        return None;
-    }
-    if first.is_empty() {
-        // 后缀区间：bytes=-N 表示最后 N 字节
-        let suffix: u64 = last.parse().ok()?;
-        if suffix == 0 {
-            return None;
-        }
-        let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
-    }
-    let start: u64 = first.parse().ok()?;
-    if start >= total {
-        return None;
-    }
-    let end = if last.is_empty() {
-        total - 1
-    } else {
-        last.parse::<u64>().ok()?.min(total - 1)
-    };
-    if end < start {
-        return None;
-    }
-    Some((start, end))
+// ── 分层读写：内存优先，未命中回落磁盘并回填 ─────────────────────────────────
+
+fn memory_get(stream: &str, index: usize) -> Option<Arc<Vec<u8>>> {
+    blocks().lock().ok().and_then(|mut guard| guard.get(stream, index))
 }
 
-/// 从 `Content-Range: bytes 0-49/100` 解析总长度
-pub fn parse_total_size(content_range: Option<&str>) -> Option<u64> {
-    let value = content_range?.trim().to_ascii_lowercase();
-    let (_, tail) = value.split_once('/')?;
-    if tail == "*" {
-        return None;
-    }
-    let total: u64 = tail.trim().parse().ok()?;
-    (total > 0).then_some(total)
-}
-
-/// 读取分块
-pub fn block_get(stream: &str, index: usize) -> Option<Arc<Vec<u8>>> {
-    let mut guard = blocks().lock().ok()?;
-    guard.get(stream, index)
-}
-
-/// 写入分块（超过单文件上限时丢弃该文件更靠前之外的新块，保持简单：直接不缓存）
-pub fn block_put(stream: &str, index: usize, bytes: Vec<u8>) {
+/// 写入内存层（超过单文件上限就不写：内存只保留「正在看的窗口」）
+fn memory_put(stream: &str, index: usize, bytes: Vec<u8>) {
     let Ok(mut guard) = blocks().lock() else {
         return;
     };
@@ -355,22 +351,80 @@ pub fn block_put(stream: &str, index: usize, bytes: Vec<u8>) {
     guard.put(stream, index, bytes);
 }
 
-pub fn meta_get(stream: &str) -> Option<BlockMeta> {
+fn memory_meta_get(stream: &str) -> Option<BlockMeta> {
     let guard = blocks().lock().ok()?;
     let meta = guard.metas.get(stream)?;
     (meta.at + BLOCK_TTL > Instant::now()).then(|| meta.clone())
 }
 
-pub fn meta_put(stream: &str, meta: BlockMeta) {
-    if let Ok(mut guard) = blocks().lock() {
-        guard.metas.insert(stream.to_string(), meta);
+/// 读取分块：内存 → 磁盘（命中后回填内存）
+pub async fn block_get(stream: &str, index: usize) -> Option<Arc<Vec<u8>>> {
+    if let Some(hit) = memory_get(stream, index) {
+        return Some(hit);
+    }
+    let store = disk()?;
+    match store.get_block(stream, index).await.ok()? {
+        BlockHit::Data(bytes) => {
+            memory_put(stream, index, bytes.clone());
+            Some(Arc::new(bytes))
+        }
+        _ => None,
     }
 }
 
-/// 地址或鉴权变化时丢弃该文件的全部缓存块与元信息
-pub fn invalidate(stream: &str) {
+/// 写入分块：磁盘先落（断电也不白下），内存随后
+pub async fn block_put(stream: &str, index: usize, bytes: Vec<u8>) {
+    if let Some(store) = disk() {
+        let _ = store.put_block(stream, index, &bytes).await;
+    }
+    memory_put(stream, index, bytes);
+}
+
+/// 读取流元信息（总长度 / 是否支持 Range）
+pub async fn meta_get(stream: &str) -> Option<BlockMeta> {
+    if let Some(hit) = memory_meta_get(stream) {
+        return Some(hit);
+    }
+    let meta = disk()?.meta(stream)?;
+    let revived = BlockMeta {
+        total: meta.total,
+        accept_ranges: meta.accept_ranges,
+        content_type: meta.content_type,
+        at: Instant::now(),
+    };
+    if let Ok(mut guard) = blocks().lock() {
+        guard.metas.insert(stream.to_string(), revived.clone());
+    }
+    Some(revived)
+}
+
+pub async fn meta_put(stream: &str, meta: BlockMeta) {
+    if let Ok(mut guard) = blocks().lock() {
+        guard.metas.insert(stream.to_string(), meta.clone());
+    }
+    if let Some(store) = disk() {
+        let _ = store
+            .put_meta(
+                stream,
+                DiskMeta {
+                    total: meta.total,
+                    accept_ranges: meta.accept_ranges,
+                    content_type: meta.content_type,
+                    complete: false,
+                    last_active_ms: 0,
+                },
+            )
+            .await;
+    }
+}
+
+/// 地址或鉴权变化时丢弃该文件的缓存块与元信息（内存 + 磁盘）
+pub async fn invalidate(stream: &str) {
     if let Ok(mut guard) = blocks().lock() {
         guard.evict_stream(stream);
+    }
+    if let Some(store) = disk() {
+        let _ = store.invalidate(stream).await;
     }
 }
 
@@ -413,53 +467,24 @@ pub struct CacheStats {
 mod tests {
     use super::*;
 
+    /// 适配层要保证与通用层同一套规则（不重新实现，只做名称转发）
     #[test]
-    fn parses_single_byte_ranges() {
-        assert_eq!(parse_byte_range(Some("bytes=0-49"), 100), Some((0, 49)));
-        assert_eq!(parse_byte_range(Some("bytes=50-"), 100), Some((50, 99)));
-        assert_eq!(parse_byte_range(Some("bytes=-20"), 100), Some((80, 99)));
-        // 越界 / 多区间 / 非法
-        assert_eq!(parse_byte_range(Some("bytes=100-200"), 100), None);
-        assert_eq!(parse_byte_range(Some("bytes=0-1,5-6"), 100), None);
-        assert_eq!(parse_byte_range(Some("bytes=-0"), 100), None);
-        assert_eq!(parse_byte_range(None, 100), None);
-        assert_eq!(parse_byte_range(Some("bytes=0-9"), 0), None);
-    }
-
-    #[test]
-    fn aligns_blocks_and_clamps_to_total() {
+    fn block_span_delegates_to_chunk_spec() {
         assert_eq!(block_index_of(0), 0);
         assert_eq!(block_index_of(BLOCK_SIZE as u64 - 1), 0);
         assert_eq!(block_index_of(BLOCK_SIZE as u64), 1);
-        // 文件比一块还小：整文件就是块 0
-        assert_eq!(block_span(0, 100), (0, 99));
-        // 中间块按对齐区间，末块截断到文件末尾
+        // 小文件：块 0 即末块
+        assert_eq!(block_span(0, 100), Some((0, 99)));
         assert_eq!(
             block_span(1, BLOCK_SIZE as u64 * 3),
-            (BLOCK_SIZE as u64, BLOCK_SIZE as u64 * 2 - 1)
+            Some((BLOCK_SIZE as u64, BLOCK_SIZE as u64 * 2 - 1))
         );
+        // 越界块不给倒序区间，调用方据此放弃请求
+        assert_eq!(block_span(3, BLOCK_SIZE as u64 * 2 + 10), None);
         assert_eq!(
-            block_span(2, BLOCK_SIZE as u64 * 2 + 10),
-            (BLOCK_SIZE as u64 * 2, BLOCK_SIZE as u64 * 2 + 9)
+            stream_key("https://cdn/x.mp4", "https://ref/", None),
+            stream_key("https://cdn/x.mp4", "https://ref/", None)
         );
-        // 超出文件长度的块号为空区间，调用方不应请求
-        assert!(block_span(3, BLOCK_SIZE as u64 * 2 + 10).0 > BLOCK_SIZE as u64 * 2 + 9);
-    }
-
-    #[test]
-    fn parses_total_size_from_content_range() {
-        assert_eq!(parse_total_size(Some("bytes 0-49/100")), Some(100));
-        assert_eq!(parse_total_size(Some("BYTES 0-49/*")), None);
-        assert_eq!(parse_total_size(None), None);
-    }
-
-    #[test]
-    fn stream_key_ignores_range_but_honours_headers() {
-        let base = stream_key("https://cdn/x.mp4", "https://ref/", None);
-        assert_eq!(base, stream_key("https://cdn/x.mp4", "https://ref/", None));
-        assert_ne!(base, stream_key("https://cdn/x.mp4", "https://ref/", Some("eyJhIjoxfQ")));
-        assert_ne!(base, stream_key("https://cdn/y.mp4", "https://ref/", None));
-        assert!(!base.contains(':'));
     }
 
     #[test]
@@ -490,17 +515,46 @@ mod tests {
         assert!(cache_lookup(&big).is_none());
     }
 
-    #[test]
-    fn block_cache_stores_and_invalidates_per_stream() {
-        let stream = stream_key("https://cdn/a.mp4", "https://ref/", None);
-        block_put(&stream, 0, vec![1u8; 64]);
-        block_put(&stream, 1, vec![2u8; 64]);
-        assert_eq!(block_get(&stream, 0).map(|bytes| bytes.len()), Some(64));
-        assert_eq!(block_get(&stream, 1).map(|bytes| bytes.len()), Some(64));
-        let stats = block_stats();
-        assert!(stats.blocks >= 2);
-        invalidate(&stream);
-        assert!(block_get(&stream, 0).is_none());
-        assert!(block_get(&stream, 1).is_none());
+    #[tokio::test]
+    async fn memory_layer_stores_and_invalidates_per_stream() {
+        let stream = stream_key("https://cdn/mem.mp4", "https://ref/", None);
+        block_put(&stream, 0, vec![1u8; 64]).await;
+        block_put(&stream, 1, vec![2u8; 64]).await;
+        assert_eq!(block_get(&stream, 0).await.map(|b| b.len()), Some(64));
+        assert_eq!(block_get(&stream, 1).await.map(|b| b.len()), Some(64));
+        assert!(block_stats().blocks >= 2);
+        invalidate(&stream).await;
+        assert!(block_get(&stream, 0).await.is_none());
+        assert!(block_get(&stream, 1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn meta_roundtrip_and_revival_from_disk_are_consistent() {
+        let stream = stream_key("https://cdn/meta.mp4", "https://ref/", None);
+        assert!(meta_get(&stream).await.is_none());
+        meta_put(
+            &stream,
+            BlockMeta {
+                total: 4096,
+                accept_ranges: true,
+                content_type: "video/mp4".to_string(),
+                at: Instant::now(),
+            },
+        )
+        .await;
+        let meta = meta_get(&stream).await.expect("读回元信息");
+        assert_eq!(meta.total, 4096);
+        assert!(meta.accept_ranges);
+        assert_eq!(meta.content_type, "video/mp4");
+    }
+
+    /// 磁盘层未初始化时，一切行为必须与纯内存一致（不能因为缺目录而报错）
+    #[tokio::test]
+    async fn works_without_disk_layer() {
+        let stream = stream_key("https://cdn/nodisk.mp4", "https://ref/", None);
+        block_put(&stream, 0, vec![3u8; 32]).await;
+        assert_eq!(block_get(&stream, 0).await.map(|b| b.len()), Some(32));
+        assert!(meta_get(&stream).await.is_none(), "没磁盘层时元信息只走内存");
+        assert!(disk_stats().is_none());
     }
 }

@@ -244,6 +244,12 @@ pub async fn search_video(
             if token.is_cancelled() {
                 return;
             }
+            // 出片率样本：连得上却什么都搜不出来的源，对玩家就是坏源。
+            // 只看 HTTP 状态码的话，这种空壳源会永远排在前面占着首轮窗口
+            crate::client::mark_yield(
+                &api_base,
+                result.as_ref().map(|list| !list.is_empty()).unwrap_or(false),
+            );
             // 空结果也要回报，便于「收全所有源」模式及时结束
             let _ = tx.send((name, result.unwrap_or_default()));
         });

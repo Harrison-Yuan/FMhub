@@ -12,7 +12,7 @@
 
 use crate::client::DANMAKU_CLIENT;
 use crate::models::DanmuItem;
-use crate::parser::{extract_episode_num, urlencode};
+use crate::parser::urlencode;
 use crate::storage;
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -137,20 +137,27 @@ async fn fetch_inner(title: &str, episode_label: &str) -> Vec<DanmuItem> {
     let base = workers_base();
 
     // ── 1. 搜索动漫 ──
+    // 匹配（哪一部、哪一集）全在 danmaku_match 里，纯函数、可单测；
+    // 这里只管抓与缓存。找不到就干脆不出弹幕，也不要拿别的剧的凑数
     let search_url = format!("{}/api/v2/search/anime?keyword={}", base, urlencode(title));
     let Some(body) = try_get_json(&DANMAKU_CLIENT, &search_url, 15).await else {
         eprintln!("[danmaku] search failed for '{}'", title);
         return vec![];
     };
-    let Some(animes) = body["animes"].as_array().filter(|a| !a.is_empty()) else {
-        eprintln!("[danmaku] no animes for '{}'", title);
+    let candidates = crate::danmaku_match::parse_animes(&body);
+    let Some((anime, score)) = crate::danmaku_match::pick_anime(title, &candidates) else {
+        eprintln!(
+            "[danmaku] 候选 {} 个里没有与「{}」对得上的作品，跳过弹幕",
+            candidates.len(),
+            title
+        );
         return vec![];
     };
-    let Some(anime_id) = animes[0]["animeId"].as_i64() else {
-        eprintln!("[danmaku] missing animeId for '{}'", title);
-        return vec![];
-    };
-    eprintln!("[danmaku] matched anime_id={} for '{}'", anime_id, title);
+    let anime_id = anime.id;
+    eprintln!(
+        "[danmaku] matched anime_id={} (score={score}, title='{}') for '{}'",
+        anime_id, anime.title, title
+    );
 
     // 短暂间隔，缓解限流
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -161,34 +168,14 @@ async fn fetch_inner(title: &str, episode_label: &str) -> Vec<DanmuItem> {
         eprintln!("[danmaku] bangumi failed for anime_id={}", anime_id);
         return vec![];
     };
-    let Some(episodes) = bg_body["bangumi"]["episodes"].as_array() else {
-        eprintln!("[danmaku] no episodes in bangumi for anime_id={}", anime_id);
-        return vec![];
-    };
+    let episodes = crate::danmaku_match::parse_episodes(&bg_body);
 
-    // 匹配剧集
-    let target_num = extract_episode_num(episode_label);
-    let matched = if let Some(num) = target_num {
-        episodes
-            .iter()
-            .find(|ep| {
-                // episodeNumber 可能是字符串 "1" 或数字 1
-                ep["episodeNumber"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .or_else(|| ep["episodeNumber"].as_i64())
-                    == Some(num as i64)
-            })
-            .or_else(|| episodes.first())
-    } else {
-        episodes.first()
-    };
-    let Some(episode) = matched else {
-        eprintln!("[danmaku] no matching episode for '{}'", episode_label);
-        return vec![];
-    };
-    let Some(episode_id) = episode["episodeId"].as_i64() else {
-        eprintln!("[danmaku] missing episodeId");
+    let Some(episode_id) = crate::danmaku_match::pick_episode(&episodes, episode_label) else {
+        eprintln!(
+            "[danmaku] 该作品共 {} 集，取不到「{}」对应的那一集，宁缺不残",
+            episodes.len(),
+            episode_label
+        );
         return vec![];
     };
     eprintln!(

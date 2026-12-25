@@ -53,6 +53,8 @@ interface Props {
   resumeSignal?: number;
   /** 宿主读取当前播放位置（转交小窗时用），由播放器持续刷新 */
   positionRef?: { current: number };
+  /** 当前位置之后还缓冲了多少秒，预取窗口按它决定往后进几集 */
+  bufferRef?: { current: number };
   /** 播完回调：用于自动连播下一集 */
   onEnded?: () => void;
   /** 播放失败（含首帧超时 / 解码黑屏）：上报失败类型，由上层决定换线路 / 换源 */
@@ -85,6 +87,23 @@ function domain(url: string): string {
   } catch {
     return "";
   }
+}
+
+/**
+ * 当前位置之后「连续」缓冲了多少秒。
+ *
+ * `video.buffered` 是多段区间，只有一路播到那里才算真水位：
+ * 跳着缓冲 10 分钟不等于能连播，所以只取覆盖当前点的那一段。
+ */
+function bufferedAhead(video: HTMLVideoElement): number {
+  const at = video.currentTime;
+  if (!Number.isFinite(at)) return 0;
+  for (let index = 0; index < video.buffered.length; index += 1) {
+    const start = video.buffered.start(index);
+    const end = video.buffered.end(index);
+    if (at >= start - 0.5 && at < end) return Math.max(0, end - at);
+  }
+  return 0;
 }
 
 /** 清晰度选择的本地兜底（后端不可用时使用，规则与 fm-core::quality 一致） */
@@ -144,6 +163,7 @@ export function VideoPlayer({
   detached = false,
   resumeSignal = 0,
   positionRef,
+  bufferRef,
   onEnded,
   onError,
   onRetry,
@@ -317,6 +337,7 @@ export function VideoPlayer({
     const video = art.video as HTMLVideoElement;
     const target = activeProgressTargetRef.current;
     if (positionRef) positionRef.current = video.currentTime;
+    if (bufferRef) bufferRef.current = bufferedAhead(video);
     // 交给小窗播放时进度由小窗写；但显式交接（force）仍要落一次，对方才接得上
     if (detachedRef.current && !force) return;
     if (
@@ -332,7 +353,7 @@ export function VideoPlayer({
     if (video.currentTime > 5 && video.duration - video.currentTime > 10) {
       setProgress(target.title, target.episode, video.currentTime);
     }
-  }, [positionRef]);
+  }, [positionRef, bufferRef]);
 
   const clearMetaHandler = useCallback((video: HTMLVideoElement) => {
     if (metaHandlerRef.current) {

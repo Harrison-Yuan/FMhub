@@ -10,11 +10,16 @@ import {
   removeTvboxConfig,
   setSourceEnabled,
   setTvboxEnabled,
+  sourceHealthReport,
+  sourceInspect,
+  type HealthSnapshot,
+  type HealthVerdict,
   type ProxyStats,
   type SourceRow,
   type TvboxRow,
 } from "../lib/api";
 import { getSetting, setSetting } from "../lib/store";
+import { fmtBytes } from "../lib/format";
 import { exportDiagnostics } from "../lib/diag";
 import { toast } from "./Toast";
 
@@ -32,17 +37,56 @@ const inputStyle: React.CSSProperties = {
   color: "var(--foreground)",
 };
 
-/** 字节数格式化（缓存统计展示用） */
-function fmtBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${value >= 10 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+const VERDICT_LABEL: Record<HealthVerdict, string> = {
+  healthy: "正常",
+  shaky: "偏慢",
+  down: "失效",
+  unknown: "未测",
+};
+
+const VERDICT_COLOR: Record<HealthVerdict, string> = {
+  healthy: "#30d158",
+  shaky: "#ff9f0a",
+  down: "#ff453a",
+  unknown: "#8e8e93",
+};
+
+/**
+ * 健康徽标。判定、出片率与延迟都来自后端 `fm_media::health` 的快照，
+ * 这里只负责翻译成人话 —— 尤其「连得上但没内容」这一档，
+ * 光看 HTTP 状态码是看不出来的。
+ */
+function HealthBadge({ row }: { row?: HealthSnapshot }) {
+  if (!row) return null;
+  const details = [
+    row.ewmaMs != null ? `延迟约 ${row.ewmaMs}ms` : "延迟未测",
+    row.yieldRate != null
+      ? `出片率 ${Math.round(row.yieldRate * 100)}%（${row.probes} 次）`
+      : "暂无出片样本",
+    `${row.ok} 成功 / ${row.fail} 失败`,
+    row.cooling ? "冷却中，暂不选它" : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <span
+      className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+      style={{
+        background: `${VERDICT_COLOR[row.verdict]}22`,
+        color: VERDICT_COLOR[row.verdict],
+      }}
+      title={details}
+    >
+      <span
+        className="inline-block h-1.5 w-1.5 rounded-full"
+        style={{ background: VERDICT_COLOR[row.verdict] }}
+      />
+      {VERDICT_LABEL[row.verdict]}
+      {row.yieldRate != null && row.yieldRate < 0.35 && (
+        <span>{Math.round(row.yieldRate * 100)}%</span>
+      )}
+    </span>
+  );
 }
 
 /**
@@ -63,20 +107,24 @@ export function SourceManager({ onClose, onChanged }: Props) {
     () => getSetting("race_lines", "1") !== "0",
   );
   const [stats, setStats] = useState<ProxyStats | null>(null);
+  /** 源健康快照（判定 / 延迟 / 出片率），键为源地址 */
+  const [health, setHealth] = useState<Record<string, HealthSnapshot>>({});
   const [diagPath, setDiagPath] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, t, proxy] = await Promise.all([
+      const [s, t, proxy, report] = await Promise.all([
         listSources(),
         listTvboxConfigs(),
         getProxyStats(),
+        sourceHealthReport(),
       ]);
       setSources(s);
       setTvbox(t);
       setStats(proxy);
+      setHealth(Object.fromEntries(report.map((row) => [row.key, row])));
     } finally {
       setLoading(false);
     }
@@ -136,6 +184,28 @@ export function SourceManager({ onClose, onChanged }: Props) {
       toast(`已重新收集 ${count} 个可用源`, "info");
       await refresh();
       onChanged();
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** 主动巡检一轮：结果写进后端健康追踪器，这里只提示并刷新徽标 */
+  const handleInspect = async () => {
+    setBusy("inspect");
+    try {
+      const probes = await sourceInspect();
+      const alive = probes.filter((probe) => probe.reachable).length;
+      const empty = probes.filter(
+        (probe) => probe.reachable && !probe.produced,
+      ).length;
+      toast(
+        `巡检 ${probes.length} 个源：${alive} 个可用` +
+          (empty > 0 ? `，其中 ${empty} 个连得上但没内容` : ""),
+        alive > 0 ? "success" : "error",
+      );
+      await refresh();
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error");
     } finally {
@@ -222,15 +292,26 @@ export function SourceManager({ onClose, onChanged }: Props) {
               <section className="mb-6">
                 <div className="mb-2 flex items-center justify-between">
                   <h3 className="text-[13px] font-semibold">采集源（{sources.length}）</h3>
-                  <button
-                    onClick={() => void handleReload()}
-                    disabled={busy !== null}
-                    className="rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--secondary)] disabled:opacity-50"
-                    style={{ color: "var(--text-secondary)" }}
-                    title="重新读取配置并拉取 TVBox 配置中的源"
-                  >
-                    {busy === "reload" ? "重新收集中..." : "重新发现源"}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => void handleInspect()}
+                      disabled={busy !== null}
+                      className="rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--secondary)] disabled:opacity-50"
+                      style={{ color: "var(--text-secondary)" }}
+                      title="并发受限地试一遍全部启用源：连通性、延迟与「连得上但没内容」都会记进健康档案，搜索结果据此排序"
+                    >
+                      {busy === "inspect" ? "巡检中..." : "健康巡检"}
+                    </button>
+                    <button
+                      onClick={() => void handleReload()}
+                      disabled={busy !== null}
+                      className="rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--secondary)] disabled:opacity-50"
+                      style={{ color: "var(--text-secondary)" }}
+                      title="重新读取配置并拉取 TVBox 配置中的源"
+                    >
+                      {busy === "reload" ? "重新收集中..." : "重新发现源"}
+                    </button>
+                  </div>
                 </div>
 
                 <div
@@ -270,6 +351,7 @@ export function SourceManager({ onClose, onChanged }: Props) {
                               已停用
                             </span>
                           )}
+                          <HealthBadge row={health[source.url]} />
                         </div>
                         <div
                           className="truncate text-[11px]"
@@ -499,6 +581,17 @@ export function SourceManager({ onClose, onChanged }: Props) {
                         命中 {stats.blocks.hits} · 回源 {stats.blocks.misses}
                       </span>
                       <span>清单/分片缓存 {fmtBytes(stats.whole.bytes)}</span>
+                      {stats.disk ? (
+                        <span>
+                          磁盘缓存 {fmtBytes(stats.disk.bytes)} /{" "}
+                          {stats.disk.streams} 条流（{stats.disk.completeStreams}{" "}
+                          条已下全）
+                        </span>
+                      ) : (
+                        <span style={{ color: "var(--text-tertiary)" }}>
+                          磁盘缓存未启用
+                        </span>
+                      )}
                     </div>
                     {stats.hosts.length > 0 && (
                       <div
