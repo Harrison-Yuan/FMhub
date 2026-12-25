@@ -47,6 +47,48 @@ pub fn should_try_next_source(failure: Option<FailureKind>) -> bool {
         .unwrap_or(true)
 }
 
+/// 片头/片尾跳过的秒数上限（10 分钟，避免误填把整集吃掉）
+pub const SERIES_SKIP_MAX_SECONDS: i64 = 600;
+/// 距离片头/片尾边界至少保留的安全秒数
+const SERIES_SKIP_GUARD_SECONDS: f64 = 5.0;
+
+/// 规范化跳过秒数：非法值归零，超出范围截断
+pub fn normalize_skip_seconds(value: i64) -> i64 {
+    if value <= 0 {
+        0
+    } else {
+        value.min(SERIES_SKIP_MAX_SECONDS)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkipPlan {
+    /// 实际起播位置（已叠加片头跳过）
+    pub seek_to: f64,
+    /// 到达该时间点即视为播完（触发连播）；无片尾设置时为 None
+    pub outro_at: Option<f64>,
+}
+
+/// 按剧记忆片头/片尾后的起播与「播完」判定点。
+/// 两条边界都留出 `SERIES_SKIP_GUARD_SECONDS`，避免跳过整集或立刻触发连播。
+pub fn skip_plan(resume: f64, duration: f64, intro: i64, outro: i64) -> SkipPlan {
+    let resume = if resume.is_finite() && resume > 0.0 { resume } else { 0.0 };
+    if !duration.is_finite() || duration <= 0.0 {
+        return SkipPlan { seek_to: resume, outro_at: None };
+    }
+    let latest = (duration - SERIES_SKIP_GUARD_SECONDS).max(0.0);
+    let intro = normalize_skip_seconds(intro) as f64;
+    let outro = normalize_skip_seconds(outro) as f64;
+    let seek_to = resume.max(intro.min(latest));
+    let outro_at = if outro > 0.0 {
+        Some(duration - outro.min(latest))
+    } else {
+        None
+    };
+    SkipPlan { seek_to, outro_at }
+}
+
 /// 候选源的唯一标识（与前端 triedSources 保持一致）
 pub fn candidate_key(item: &VideoItem) -> String {
     format!("{}|{}", item.source.api_url, item.id)
@@ -380,5 +422,34 @@ mod tests {
             next_line_index_pref(&[2], 0, 3, &[0], Some(FailureKind::Cancelled)),
             None
         );
+    }
+
+    #[test]
+    fn skip_plan_resumes_after_intro_and_marks_outro() {
+        // 100 秒的集，片头 30 秒、片尾 10 秒：从头播应跳到 30 秒
+        let plan = skip_plan(0.0, 100.0, 30, 10);
+        assert_eq!(plan.seek_to, 30.0);
+        assert_eq!(plan.outro_at, Some(90.0));
+
+        // 续播位置已经在片头之后：保留续播位置
+        let plan = skip_plan(45.0, 100.0, 30, 0);
+        assert_eq!(plan.seek_to, 45.0);
+        assert_eq!(plan.outro_at, None);
+    }
+
+    #[test]
+    fn skip_plan_clamps_to_safe_window() {
+        // 片头填得比整集还长：最多跳到 duration - 5
+        let plan = skip_plan(0.0, 40.0, 600, 0);
+        assert_eq!(plan.seek_to, 35.0);
+        // 片尾同理，不会在开场就触发「播完」
+        let plan = skip_plan(0.0, 40.0, 0, 600);
+        assert_eq!(plan.outro_at, Some(5.0));
+        // 非法输入归零；时长未知时不做任何跳转
+        assert_eq!(normalize_skip_seconds(-3), 0);
+        assert_eq!(normalize_skip_seconds(9999), SERIES_SKIP_MAX_SECONDS);
+        let plan = skip_plan(12.0, 0.0, 30, 30);
+        assert_eq!(plan.seek_to, 12.0);
+        assert_eq!(plan.outro_at, None);
     }
 }

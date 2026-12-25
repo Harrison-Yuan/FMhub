@@ -8,6 +8,8 @@ import {
   buildProxyUrl,
   checkProxyMode,
   getProxyInfo,
+  pickQualityLevel,
+  seriesSkipPlan,
   setKeepAwake,
   type ProxyInfo,
 } from "../lib/api";
@@ -15,9 +17,12 @@ import { claimTvFocus, isTvMode } from "../lib/tv";
 import { clearProgress, getProgress, setProgress } from "../lib/store";
 import { diag, exportDiagnostics, safeUrl } from "../lib/diag";
 import {
+  DANMAKU_DEFAULTS,
   sharpenKernel,
+  type DanmakuSettings,
   type PictureMode,
   type PlayerFailureKind,
+  type QualityPref,
 } from "../lib/playerDisplay";
 
 interface Props {
@@ -34,6 +39,14 @@ interface Props {
   sharpen?: number;
   /** 播放时阻止系统休眠 */
   keepAwake?: boolean;
+  /** 清晰度偏好（仅对 HLS 多码率生效；compat 固定最低档） */
+  quality?: QualityPref;
+  /** 按剧片头跳过秒数 */
+  introSkip?: number;
+  /** 按剧片尾跳过秒数 */
+  outroSkip?: number;
+  /** 弹幕显示设置 */
+  danmaku?: DanmakuSettings;
   /** 播完回调：用于自动连播下一集 */
   onEnded?: () => void;
   /** 播放失败（含首帧超时 / 解码黑屏）：上报失败类型，由上层决定换线路 / 换源 */
@@ -68,6 +81,30 @@ function domain(url: string): string {
   }
 }
 
+/** 清晰度选择的本地兜底（后端不可用时使用，规则与 fm-core::quality 一致） */
+function pickLevelLocal(
+  levels: Array<{ index: number; height: number; bitrate: number }>,
+  quality: QualityPref,
+): number | null {
+  if (levels.length === 0 || quality === "auto") return null;
+  if (quality === "compat") {
+    const lowest = [...levels].sort(
+      (a, b) => a.height - b.height || a.bitrate - b.bitrate,
+    )[0];
+    return lowest ? lowest.index : null;
+  }
+  const ceiling =
+    quality === "1080p" ? 1080 : quality === "720p" ? 720 : 480;
+  const fitting = levels.filter(
+    (level) => level.height > 0 && level.height <= ceiling,
+  );
+  const pool = fitting.length > 0 ? fitting : levels;
+  const chosen = [...pool].sort(
+    (a, b) => b.height - a.height || b.bitrate - a.bitrate,
+  )[0];
+  return chosen ? chosen.index : null;
+}
+
 /** 从后端加载弹幕数据 */
 async function fetchDanmaku(
   title: string,
@@ -94,6 +131,10 @@ export function VideoPlayer({
   pictureMode = "fit",
   sharpen = 0,
   keepAwake = false,
+  quality = "auto",
+  introSkip = 0,
+  outroSkip = 0,
+  danmaku = DANMAKU_DEFAULTS,
   onEnded,
   onError,
   onRetry,
@@ -175,6 +216,18 @@ export function VideoPlayer({
   const isPlayingRef = useRef(false);
   const keepAwakeEngagedRef = useRef(false);
   const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
+  // 清晰度偏好 / 片头片尾跳过 / 弹幕设置：用 ref 传给事件与回调
+  const qualityRef = useRef(quality);
+  qualityRef.current = quality;
+  const introSkipRef = useRef(introSkip);
+  introSkipRef.current = introSkip;
+  const outroSkipRef = useRef(outroSkip);
+  outroSkipRef.current = outroSkip;
+  const outroAtRef = useRef<number | null>(null);
+  const outroTriggeredRef = useRef(false);
+  const danmakuSettingsRef = useRef(danmaku);
+  danmakuSettingsRef.current = danmaku;
+  const danmakuBlockKeyRef = useRef(danmaku.blocklist.join("|"));
 
   // 窗口全屏状态（Tauri 窗口全屏，而非浏览器 Fullscreen API）
   const isFullscreenRef = useRef(false);
@@ -471,6 +524,122 @@ export function VideoPlayer({
     };
   }, [pictureMode, playerReady, url]);
 
+  /** 按剧片头/片尾跳过后的起播位置与播完判定点（由 fm-core 统一计算） */
+  const applyStartPlan = useCallback(
+    (video: HTMLVideoElement, resumeAt: number, autoplay: boolean) => {
+      outroAtRef.current = null;
+      outroTriggeredRef.current = false;
+      const run = async () => {
+        const duration =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : 0;
+        const plan = await seriesSkipPlan(
+          resumeAt,
+          duration,
+          introSkipRef.current,
+          outroSkipRef.current,
+        );
+        const seekTo = plan?.seekTo ?? resumeAt;
+        if (seekTo > 5 && duration > 0 && seekTo < duration - 5) {
+          try {
+            video.currentTime = seekTo;
+          } catch {
+            /* ignore */
+          }
+        }
+        outroAtRef.current = plan?.outroAt ?? null;
+        if (autoplay) void video.play().catch(() => undefined);
+      };
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        void run();
+        return;
+      }
+      // 时长尚未就绪（hls.js 常见）：先按续播位置起播，元数据到达后再补片头跳跃
+      if (resumeAt > 5) {
+        try {
+          video.currentTime = resumeAt;
+        } catch {
+          /* ignore */
+        }
+      }
+      if (autoplay) void video.play().catch(() => undefined);
+      const onMeta = () => {
+        video.removeEventListener("loadedmetadata", onMeta);
+        const duration =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : 0;
+        if (duration <= 0) return;
+        void seriesSkipPlan(
+          resumeAt,
+          duration,
+          introSkipRef.current,
+          outroSkipRef.current,
+        ).then((plan) => {
+          if (!plan) return;
+          if (plan.seekTo > resumeAt + 0.5 && plan.seekTo < duration - 5) {
+            try {
+              video.currentTime = plan.seekTo;
+            } catch {
+              /* ignore */
+            }
+          }
+          outroAtRef.current = plan.outroAt;
+        });
+      };
+      video.addEventListener("loadedmetadata", onMeta);
+    },
+    [],
+  );
+
+  /** 把清晰度偏好应用到 hls.js（自动 = 交给 ABR；其余固定或封顶到目标档） */
+  const applyHlsQuality = useCallback(
+    async (hls: Hls, preference: QualityPref) => {
+      const levels = (hls.levels ?? []).map((level, index) => ({
+        index,
+        height: Number(level.height) || 0,
+        bitrate: Number(level.bitrate) || 0,
+      }));
+      if (levels.length === 0) return;
+      if (preference === "auto") {
+        try {
+          hls.autoLevelCapping = -1;
+          hls.currentLevel = -1;
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      let picked = await pickQualityLevel(levels, preference);
+      if (picked === null || picked === undefined) {
+        picked = pickLevelLocal(levels, preference);
+      }
+      if (picked === null || picked < 0 || picked >= levels.length) return;
+      try {
+        if (preference === "compat") {
+          // 兼容档：固定最低档，并封顶 ABR 不往上爬
+          hls.autoLevelCapping = picked;
+          hls.currentLevel = picked;
+        } else {
+          hls.autoLevelCapping = -1;
+          hls.currentLevel = picked;
+        }
+      } catch {
+        /* ignore */
+      }
+      diag("player", `quality=${preference} -> level ${picked}`);
+    },
+    [],
+  );
+
+  // 清晰度变化时立即套用到正在播放的 hls 实例
+  useEffect(() => {
+    const hls = hlsRef.current;
+    if (!hls || !usingHlsRef.current) return;
+    void applyHlsQuality(hls, quality);
+  }, [quality, applyHlsQuality]);
+
   /** 原生 / 普通 MP4 播放：保留 Range 由代理负责 */
   const playDirect = useCallback(
     (
@@ -487,21 +656,14 @@ export function VideoPlayer({
       const onMeta = () => {
         video.removeEventListener("loadedmetadata", onMeta);
         metaHandlerRef.current = null;
-        if (
-          resumeAt > 5 &&
-          Number.isFinite(video.duration) &&
-          resumeAt < video.duration - 5
-        ) {
-          video.currentTime = resumeAt;
-        }
-        if (autoplay) void video.play().catch(() => undefined);
+        applyStartPlan(video, resumeAt, autoplay);
       };
       metaHandlerRef.current = onMeta;
       video.addEventListener("loadedmetadata", onMeta);
       video.src = src;
       video.load();
     },
-    [clearMetaHandler],
+    [applyStartPlan, clearMetaHandler],
   );
 
   const applyQuality = useCallback((art: Artplayer, hls: Hls) => {
@@ -595,16 +757,10 @@ export function VideoPlayer({
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         applyQuality(art, hls);
+        void applyHlsQuality(hls, qualityRef.current);
         const target = resumeAtRef.current;
         resumeAtRef.current = 0;
-        if (
-          target > 5 &&
-          Number.isFinite(video.duration) &&
-          target < video.duration - 5
-        ) {
-          video.currentTime = target;
-        }
-        if (autoplayRef.current) void video.play().catch(() => undefined);
+        applyStartPlan(video, target, autoplayRef.current);
         decodeCheckRef.current?.();
       });
 
@@ -651,7 +807,7 @@ export function VideoPlayer({
       hls.attachMedia(video);
       hls.loadSource(src);
     },
-    [applyQuality, clearMetaHandler, playDirect, reportError],
+    [applyHlsQuality, applyQuality, applyStartPlan, clearMetaHandler, playDirect, reportError],
   );
 
   /** 创建唯一的 Artplayer 实例（之后只换源，不重建） */
@@ -668,11 +824,19 @@ export function VideoPlayer({
         if (!currentTitle) return [];
         const danmu = await fetchDanmaku(currentTitle, episode || "");
         danmu.forEach((item) => (item.mode = 0));
-        if (danmu.length > 0) {
-          console.log(`[danmaku] loaded ${danmu.length} items for "${currentTitle}"`);
+        const blocklist = danmakuSettingsRef.current.blocklist;
+        const visibleItems = blocklist.length
+          ? danmu.filter(
+              (item) =>
+                !blocklist.some((word) => item.text.includes(word)),
+            )
+          : danmu;
+        if (visibleItems.length > 0) {
+          console.log(`[danmaku] loaded ${visibleItems.length} items for "${currentTitle}"`);
         }
-        return danmu as Danmu[];
+        return visibleItems as Danmu[];
       };
+      const danmakuInitial = danmakuSettingsRef.current;
 
       const option: Option = {
         container,
@@ -713,16 +877,22 @@ export function VideoPlayer({
         plugins: [
           artplayerPluginDanmuku({
             danmuku: danmakuLoader,
-            speed: 3,
-            opacity: 0.8,
-            fontSize: 20,
+            speed: danmakuInitial.speed,
+            opacity: danmakuInitial.opacity,
+            fontSize: danmakuInitial.fontSize,
             margin: [10, 100],
             antiOverlap: true,
             synchronousPlayback: true,
             mode: 0,
             modes: [0],
-            visible: true,
+            visible: danmakuInitial.visible,
             emitter: false,
+            filter: (danmu: Danmu) => {
+              const blocklist = danmakuSettingsRef.current.blocklist;
+              if (!blocklist.length) return true;
+              const text = String((danmu as { text?: string }).text ?? "");
+              return !blocklist.some((word) => text.includes(word));
+            },
           }),
         ],
       };
@@ -891,7 +1061,34 @@ export function VideoPlayer({
         isPlayingRef.current = false;
         if (!switchingRef.current) engageKeepAwake(false);
       });
-      art.on("video:timeupdate", () => saveProgress());
+      art.on("video:timeupdate", () => {
+        saveProgress();
+        const outroAt = outroAtRef.current;
+        const video = art.video as HTMLVideoElement;
+        if (
+          !outroAt ||
+          outroTriggeredRef.current ||
+          switchingRef.current ||
+          video.paused ||
+          video.ended ||
+          video.currentTime < outroAt
+        ) {
+          return;
+        }
+        // 到达片尾判定点：视为播完，交给上层连播下一集
+        outroTriggeredRef.current = true;
+        isPlayingRef.current = false;
+        engageKeepAwake(false);
+        const target = activeProgressTargetRef.current;
+        clearProgress(target.title, target.episode);
+        diag("player", `outro reached ep="${target.episode}" at ${video.currentTime.toFixed(1)}s`);
+        try {
+          video.pause();
+        } catch {
+          /* ignore */
+        }
+        onEndedRef.current?.();
+      });
       art.on("video:ended", () => {
         if (switchingRef.current) return;
         isPlayingRef.current = false;
@@ -939,6 +1136,29 @@ export function VideoPlayer({
     },
     [attachHls, engageKeepAwake, reportError, saveProgress, toggleWindowFullscreen],
   );
+
+  // ── 弹幕设置：样式即时生效；屏蔽词变化时重载弹幕列表以重新过滤 ──
+  useEffect(() => {
+    const plugin = danmukuRef.current;
+    if (!plugin) return;
+    const blockKey = danmaku.blocklist.join("|");
+    const blocklistChanged = danmakuBlockKeyRef.current !== blockKey;
+    danmakuBlockKeyRef.current = blockKey;
+    try {
+      plugin.config?.({
+        visible: danmaku.visible,
+        opacity: danmaku.opacity,
+        fontSize: danmaku.fontSize,
+        speed: danmaku.speed,
+      });
+      if (blocklistChanged) {
+        plugin.reset?.();
+        plugin.load?.();
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [danmaku, playerReady]);
 
   // ── 换源：只更新同一个播放器 ──
   useEffect(() => {

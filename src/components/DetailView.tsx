@@ -5,12 +5,20 @@ import { playbackLinePlan, prefetchMedia, raceMediaLines } from "../lib/api";
 import type { VideoDetail, EpisodeItem, VideoItem } from "../types";
 import { cleanEpisodeLabel, findEpisodeIndex, formatClock, getSourceDisplayName } from "../lib/utils";
 import {
+  DANMAKU_DEFAULTS,
   PICTURE_MODE_META,
   nextPictureMode,
+  nextQuality,
+  normalizeDanmakuSettings,
   normalizePictureMode,
+  normalizeQuality,
+  parseBlocklist,
   pictureModeSettingKey,
+  qualityLabel,
+  type DanmakuSettings,
   type PictureMode,
   type PlayerFailureKind,
+  type QualityPref,
 } from "../lib/playerDisplay";
 import {
   addFavorite,
@@ -23,6 +31,14 @@ import {
 import { ProxiedImg } from "./ProxiedImg";
 import { toast } from "./Toast";
 import { diag } from "../lib/diag";
+
+/** 片头/片尾跳过秒数上限（与 fm-core::playback::SERIES_SKIP_MAX_SECONDS 对齐） */
+const SKIP_MAX_SECONDS = 600;
+
+function clampSkip(value: unknown): number {
+  const num = Math.round(Number(value));
+  return Number.isFinite(num) ? Math.min(SKIP_MAX_SECONDS, Math.max(0, num)) : 0;
+}
 
 interface Props {
   detail: VideoDetail;
@@ -121,6 +137,15 @@ export function DetailView({
     () => getSetting("race_lines", "1") !== "0",
   );
 
+  // ── 清晰度、按剧片头片尾跳过、弹幕设置 ──
+  const [quality, setQuality] = useState<QualityPref>("auto");
+  const [introSkip, setIntroSkip] = useState(0);
+  const [outroSkip, setOutroSkip] = useState(0);
+  const [danmaku, setDanmaku] = useState<DanmakuSettings>(DANMAKU_DEFAULTS);
+  const [danmakuBlockText, setDanmakuBlockText] = useState("");
+  const [skipOpen, setSkipOpen] = useState(false);
+  const [danmakuOpen, setDanmakuOpen] = useState(false);
+
   useEffect(() => {
     setPictureMode(
       normalizePictureMode(getSetting(pictureModeSettingKey(detail.title), "fit")),
@@ -131,6 +156,32 @@ export function DetailView({
     );
     setKeepAwake(getSetting("keep_awake", "1") !== "0");
     setRaceLines(getSetting("race_lines", "1") !== "0");
+    setQuality(normalizeQuality(getSetting("video_quality", "auto")));
+    // 片头片尾按剧记忆
+    let intro = 0;
+    let outro = 0;
+    try {
+      const parsed = JSON.parse(
+        getSetting(`series_skip::${detail.title}`, "{}"),
+      ) as { intro?: unknown; outro?: unknown };
+      intro = clampSkip(parsed.intro);
+      outro = clampSkip(parsed.outro);
+    } catch {
+      /* ignore */
+    }
+    setIntroSkip(intro);
+    setOutroSkip(outro);
+    // 弹幕设置
+    let savedDanmaku = DANMAKU_DEFAULTS;
+    try {
+      savedDanmaku = normalizeDanmakuSettings(
+        JSON.parse(getSetting("danmaku_settings", "{}")),
+      );
+    } catch {
+      /* ignore */
+    }
+    setDanmaku(savedDanmaku);
+    setDanmakuBlockText(savedDanmaku.blocklist.join("\n"));
   }, [detail.title]);
 
   const cyclePictureMode = () => {
@@ -156,6 +207,30 @@ export function DetailView({
     setRaceLines(next);
     setSetting("race_lines", next ? "1" : "0");
     if (!next) lineOrderRef.current = [];
+  };
+
+  const cycleQuality = () => {
+    const next = nextQuality(quality);
+    setQuality(next);
+    setSetting("video_quality", next);
+  };
+
+  const changeSkip = (which: "intro" | "outro", value: number) => {
+    const clamped = clampSkip(value);
+    const nextIntro = which === "intro" ? clamped : introSkip;
+    const nextOutro = which === "outro" ? clamped : outroSkip;
+    setIntroSkip(nextIntro);
+    setOutroSkip(nextOutro);
+    setSetting(
+      `series_skip::${detail.title}`,
+      JSON.stringify({ intro: nextIntro, outro: nextOutro }),
+    );
+  };
+
+  const changeDanmaku = (patch: Partial<DanmakuSettings>) => {
+    const next = normalizeDanmakuSettings({ ...danmaku, ...patch });
+    setDanmaku(next);
+    setSetting("danmaku_settings", JSON.stringify(next));
   };
 
   /** 同一集在各分组（线路）下的地址，用于后台竞速 */
@@ -524,13 +599,25 @@ export function DetailView({
                   pictureMode={pictureMode}
                   sharpen={sharpen}
                   keepAwake={keepAwake}
+                  quality={quality}
+                  introSkip={introSkip}
+                  outroSkip={outroSkip}
+                  danmaku={danmaku}
                   onEnded={handleEnded}
                   onError={(reason) => void handleError(reason)}
                   onRetry={handleRetry}
                 />
               </div>
-              {/* 播放器呈现工具条：画面模式 / 锐化 / 防休眠 / 关灯 */}
-              <div className="fm-player-toolbar absolute right-4 top-4 z-40 flex items-center gap-1.5">
+              {/* 播放器呈现工具条：清晰度 / 画面模式 / 锐化 / 跳过 / 弹幕 / 防休眠 / 关灯 */}
+              <div className="fm-player-toolbar absolute right-4 top-4 z-40 flex flex-wrap items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  className="fm-player-tool-btn"
+                  onClick={cycleQuality}
+                  title="切换清晰度：自动 / 1080P / 720P / 480P / 兼容（HLS 流生效）"
+                >
+                  清晰度 · {qualityLabel(quality)}
+                </button>
                 <button
                   type="button"
                   className="fm-player-tool-btn"
@@ -570,6 +657,149 @@ export function DetailView({
                       <p className="mt-1 text-[11px] leading-relaxed opacity-70">
                         0 为关闭；只增强播放画面，下载文件保持原画。
                       </p>
+                    </div>
+                  )}
+                </div>
+                <div className="relative">
+                  <button
+                    type="button"
+                    className="fm-player-tool-btn"
+                    aria-pressed={introSkip > 0 || outroSkip > 0}
+                    onClick={() => setSkipOpen((v) => !v)}
+                    title="按剧设置片头/片尾秒数，播放时自动跳过"
+                  >
+                    跳过
+                    {introSkip > 0 || outroSkip > 0
+                      ? ` · ${introSkip}/${outroSkip}s`
+                      : ""}
+                  </button>
+                  {skipOpen && (
+                    <div className="fm-player-popover absolute right-0 top-full mt-2 w-[240px] rounded-xl p-3">
+                      <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium">
+                        <label className="flex flex-1 flex-col gap-1">
+                          <span>片头（秒）</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={SKIP_MAX_SECONDS}
+                            step={1}
+                            value={introSkip}
+                            onChange={(event) =>
+                              changeSkip("intro", Number(event.target.value))
+                            }
+                            className="w-full rounded-md bg-white/10 px-2 py-1 text-[12px] text-white outline-none"
+                            aria-label="片头跳过秒数"
+                          />
+                        </label>
+                        <label className="flex flex-1 flex-col gap-1">
+                          <span>片尾（秒）</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={SKIP_MAX_SECONDS}
+                            step={1}
+                            value={outroSkip}
+                            onChange={(event) =>
+                              changeSkip("outro", Number(event.target.value))
+                            }
+                            className="w-full rounded-md bg-white/10 px-2 py-1 text-[12px] text-white outline-none"
+                            aria-label="片尾跳过秒数"
+                          />
+                        </label>
+                      </div>
+                      <p className="mt-2 text-[11px] leading-relaxed opacity-70">
+                        0 为不跳过；按剧记忆，最多 {SKIP_MAX_SECONDS}s。片头仅在从开头起播时跳过，片尾到达时自动连播下一集。
+                      </p>
+                    </div>
+                  )}
+                </div>
+                <div className="relative">
+                  <button
+                    type="button"
+                    className="fm-player-tool-btn"
+                    aria-pressed={danmaku.visible}
+                    onClick={() => setDanmakuOpen((v) => !v)}
+                    title="弹幕设置：显示、透明度、字号、滚动速度、屏蔽词"
+                  >
+                    弹幕{danmaku.visible ? "" : " · 关"}
+                  </button>
+                  {danmakuOpen && (
+                    <div className="fm-player-popover absolute right-0 top-full mt-2 w-[260px] rounded-xl p-3">
+                      <label className="flex items-center justify-between text-[11.5px] font-medium">
+                        <span>显示弹幕</span>
+                        <input
+                          type="checkbox"
+                          checked={danmaku.visible}
+                          onChange={(event) =>
+                            changeDanmaku({ visible: event.target.checked })
+                          }
+                          className="accent-indigo-400"
+                          aria-label="显示弹幕"
+                        />
+                      </label>
+                      <div className="mt-2 flex items-center justify-between text-[11.5px] font-medium">
+                        <span>透明度</span>
+                        <output>{Math.round(danmaku.opacity * 100)}%</output>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={danmaku.opacity}
+                        onChange={(event) =>
+                          changeDanmaku({ opacity: Number(event.target.value) })
+                        }
+                        className="mt-1 w-full accent-indigo-400"
+                        aria-label="弹幕透明度"
+                      />
+                      <div className="mt-2 flex items-center justify-between text-[11.5px] font-medium">
+                        <span>字号</span>
+                        <output>{danmaku.fontSize}px</output>
+                      </div>
+                      <input
+                        type="range"
+                        min={12}
+                        max={48}
+                        step={1}
+                        value={danmaku.fontSize}
+                        onChange={(event) =>
+                          changeDanmaku({ fontSize: Number(event.target.value) })
+                        }
+                        className="mt-1 w-full accent-indigo-400"
+                        aria-label="弹幕字号"
+                      />
+                      <div className="mt-2 flex items-center justify-between text-[11.5px] font-medium">
+                        <span>滚动时长（越小越快）</span>
+                        <output>{danmaku.speed}s</output>
+                      </div>
+                      <input
+                        type="range"
+                        min={1}
+                        max={10}
+                        step={1}
+                        value={danmaku.speed}
+                        onChange={(event) =>
+                          changeDanmaku({ speed: Number(event.target.value) })
+                        }
+                        className="mt-1 w-full accent-indigo-400"
+                        aria-label="弹幕滚动时长"
+                      />
+                      <div className="mt-2 text-[11.5px] font-medium">
+                        屏蔽词（逗号或换行分隔）
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={danmakuBlockText}
+                        placeholder="如：广告, 剧透"
+                        onChange={(event) => {
+                          const raw = event.target.value;
+                          setDanmakuBlockText(raw);
+                          changeDanmaku({ blocklist: parseBlocklist(raw) });
+                        }}
+                        className="mt-1 w-full resize-none rounded-md bg-white/10 px-2 py-1 text-[12px] text-white outline-none"
+                        aria-label="弹幕屏蔽词"
+                      />
                     </div>
                   )}
                 </div>

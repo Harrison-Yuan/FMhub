@@ -17,6 +17,7 @@ pub mod m3u8;
 pub mod net;
 pub mod parser;
 pub mod playback;
+pub mod quality;
 pub mod search;
 pub mod source_handlers;
 pub mod sources;

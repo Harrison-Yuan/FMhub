@@ -24,13 +24,20 @@ pub fn parse_episodes(from: &str, urls: &str) -> Vec<EpisodeItem> {
     }
 }
 
-/// 解析按来源分组的剧集列表，仅保留可播放的 m3u8 源
+/// 解析按来源分组的剧集列表
+///
+/// 只保留「能直接播」的线路：m3u8 或已知媒体扩展名（mp4/mkv/mov/webm/flv/ts）。
+/// 分享页、player.php?url= 这类需要先解析的 HTML 地址会被过滤掉，
+/// 否则它们会占掉一个分组并在自动换线时白白消耗一次超时。
 pub fn parse_source_groups(from: &str, urls: &str) -> Vec<SourceGroup> {
     let urls = urls.replace("$$$", "$$");
     let from = from.replace("$$$", "$$");
-    if urls.is_empty() || !urls.contains("$$") {
-        // 单一来源：仅保留含 m3u8 的源
-        if !urls.contains(".m3u8") {
+    if urls.is_empty() {
+        return vec![];
+    }
+    if !urls.contains("$$") {
+        // 单一来源
+        if !group_is_playable(&urls) {
             return vec![];
         }
         let eps = parse_episodes(&from, &urls);
@@ -52,8 +59,7 @@ pub fn parse_source_groups(from: &str, urls: &str) -> Vec<SourceGroup> {
         if name.is_empty() {
             continue;
         }
-        // 跳过不含 m3u8 URL 的源（如 share 链接的 HTML 页面）
-        if !u.contains(".m3u8") {
+        if !group_is_playable(u) {
             continue;
         }
         let eps = parse_eps(u, name);
@@ -65,6 +71,38 @@ pub fn parse_source_groups(from: &str, urls: &str) -> Vec<SourceGroup> {
         }
     }
     m3u8_groups
+}
+
+/// 该分组的剧集里是否存在可直接播放的地址
+fn group_is_playable(urls: &str) -> bool {
+    urls.split('#')
+        .filter_map(|part| part.split_once('$').map(|(_, url)| url).or(Some(part)))
+        .any(|url| is_playable_url(url.trim()))
+}
+
+/// 判断单个地址是否为可直接播放的媒体地址
+pub fn is_playable_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 清单地址常把 .m3u8 放在 query 里（?url=x.m3u8），先整体匹配
+    if trimmed.contains(".m3u8") {
+        return true;
+    }
+    // 去掉 query / hash 后看路径末段的扩展名
+    let path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let last = path.rsplit('/').next().unwrap_or("");
+    if last.is_empty() {
+        return false;
+    }
+    const PLAYABLE: [&str; 6] = ["mp4", "mkv", "mov", "webm", "flv", "ts"];
+    match last.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty() && PLAYABLE.contains(&ext.to_ascii_lowercase().as_str())
+        }
+        None => false,
+    }
 }
 
 fn parse_eps(s: &str, prefix: &str) -> Vec<EpisodeItem> {
@@ -223,9 +261,31 @@ mod tests {
         assert!(groups.iter().all(|g| g.source_name != "分享页"));
         assert_eq!(groups[0].source_name, "量子源");
 
-        // 完全没有 m3u8 的源整体过滤
+        // 完全没有可播地址的源整体过滤
         let groups = parse_source_groups("干源", "第1集$https://x/share.html");
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn accepts_direct_media_links_and_query_embedded_playlists() {
+        // MP4 直链（红果官网、部分 TVBox 配置）不再被当作不可播而丢掉
+        let from = "红果$$量子";
+        let urls = "第1集$https://v.example.com/a/b.mp4#第2集$https://v.example.com/c.mp4$$第1集$https://a/1.m3u8";
+        let groups = parse_source_groups(from, urls);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].source_name, "红果");
+        assert_eq!(groups[0].episodes.len(), 2);
+
+        // .m3u8 出现在 query 里也算可播
+        assert!(is_playable_url("https://x/play?url=%2Fa%2Fb.m3u8"));
+        assert!(is_playable_url("https://x/1.MP4?sign=abc"));
+        assert!(is_playable_url("https://x/seg-1.ts"));
+        // HTML 页面与无扩展名路径不可播
+        assert!(!is_playable_url("https://x/player.php?id=1"));
+        assert!(!is_playable_url("https://x/detail/"));
+        assert!(!is_playable_url(""));
+        // 点只在目录名里出现时不算扩展名
+        assert!(!is_playable_url("https://x/v1.2/clip"));
     }
 
     #[test]

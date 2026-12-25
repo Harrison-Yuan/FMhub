@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fm_core::models::{DanmuItem, SearchResult, VideoDetail, VideoItem};
-use fm_core::{categories, client, danmaku, detail, diagnostics, playback, search, sources, storage};
+use fm_core::{categories, client, danmaku, detail, diagnostics, playback, quality, search, sources, storage};
 use tauri::{Emitter, Manager};
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -184,6 +184,22 @@ fn playback_line_plan(
             failure,
         ),
     }
+}
+
+/// 清晰度档位选择：按用户偏好从 hls.js 的 level 列表挑一档。
+/// 返回 None 表示保持 ABR 自动码率。
+#[tauri::command]
+fn quality_pick_level(
+    levels: Vec<quality::LevelInfo>,
+    quality: String,
+) -> Option<usize> {
+    quality::pick_level(&levels, quality::Quality::parse(&quality))
+}
+
+/// 按剧片头/片尾跳过：返回起播位置与「播完」判定点。
+#[tauri::command]
+fn series_skip_plan(resume: f64, duration: f64, intro: i64, outro: i64) -> playback::SkipPlan {
+    playback::skip_plan(resume, duration, intro, outro)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -502,6 +518,8 @@ pub fn run() {
             get_video_detail,
             playback_fallback,
             playback_line_plan,
+            quality_pick_level,
+            series_skip_plan,
             fetch_categories,
             fetch_subcategories,
             fetch_danmaku,

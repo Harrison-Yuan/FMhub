@@ -330,6 +330,55 @@ export async function getProxyStats(): Promise<ProxyStats | null> {
   }
 }
 
+// ─── 清晰度档位 / 片头片尾跳过 ────────────────────────────────────────────────
+
+export interface QualityLevel {
+  index: number;
+  height: number;
+  bitrate: number;
+}
+
+/** 按质量偏好从 hls level 列表挑一档；返回 null 表示保持 ABR 自动码率 */
+export async function pickQualityLevel(
+  levels: QualityLevel[],
+  quality: string,
+): Promise<number | null> {
+  try {
+    return await invoke<number | null>("quality_pick_level", {
+      levels,
+      quality,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export interface SkipPlan {
+  /** 实际起播位置（已叠加片头跳过） */
+  seekTo: number;
+  /** 到达该时间点即视为播完（触发连播）；无片尾设置时为 null */
+  outroAt: number | null;
+}
+
+/** 按剧片头/片尾跳过：由 fm-core 统一计算起播位置与播完判定点 */
+export async function seriesSkipPlan(
+  resume: number,
+  duration: number,
+  intro: number,
+  outro: number,
+): Promise<SkipPlan | null> {
+  try {
+    return await invoke<SkipPlan>("series_skip_plan", {
+      resume,
+      duration,
+      intro,
+      outro,
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** 播放期间防休眠（桌面端系统级；Android 由浏览器 Wake Lock 兜底） */
 export async function setKeepAwake(active: boolean): Promise<void> {
   try {

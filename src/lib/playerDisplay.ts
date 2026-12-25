@@ -74,3 +74,95 @@ export type PlayerFailureKind =
   | "media"
   | "rejected"
   | "unknown";
+
+// ─── 清晰度偏好（与 fm-core::quality::Quality 对齐） ─────────────────────────────
+
+export const QUALITY_OPTIONS = [
+  "auto",
+  "1080p",
+  "720p",
+  "480p",
+  "compat",
+] as const;
+
+export type QualityPref = (typeof QUALITY_OPTIONS)[number];
+
+export function normalizeQuality(value: string | null | undefined): QualityPref {
+  return (QUALITY_OPTIONS as readonly string[]).includes(value ?? "")
+    ? (value as QualityPref)
+    : "auto";
+}
+
+export function nextQuality(current: QualityPref): QualityPref {
+  const index = QUALITY_OPTIONS.indexOf(current);
+  return QUALITY_OPTIONS[(index + 1) % QUALITY_OPTIONS.length];
+}
+
+export function qualityLabel(value: QualityPref): string {
+  switch (value) {
+    case "auto":
+      return "自动";
+    case "1080p":
+      return "1080P";
+    case "720p":
+      return "720P";
+    case "480p":
+      return "480P";
+    case "compat":
+      return "兼容";
+  }
+}
+
+// ─── 弹幕设置 ────────────────────────────────────────────────────────────────
+
+export interface DanmakuSettings {
+  visible: boolean;
+  /** 透明度 0–1 */
+  opacity: number;
+  /** 字号（px） */
+  fontSize: number;
+  /** 滚动时长（秒，1–10，越小越快） */
+  speed: number;
+  /** 屏蔽词（逗号/换行分隔，任一命中即隐藏） */
+  blocklist: string[];
+}
+
+export const DANMAKU_DEFAULTS: DanmakuSettings = {
+  visible: true,
+  opacity: 0.8,
+  fontSize: 20,
+  speed: 3,
+  blocklist: [],
+};
+
+export function parseBlocklist(raw: string): string[] {
+  return raw
+    .split(/[\n,，]/)
+    .map((word) => word.trim())
+    .filter((word) => word.length > 0)
+    .slice(0, 100);
+}
+
+export function normalizeDanmakuSettings(
+  input: Partial<{
+    visible: boolean;
+    opacity: number;
+    fontSize: number;
+    speed: number;
+    blocklist: string[];
+  }>,
+): DanmakuSettings {
+  const clamp = (value: unknown, min: number, max: number, fallback: number) => {
+    const num = Number(value);
+    return Number.isFinite(num) ? Math.min(max, Math.max(min, num)) : fallback;
+  };
+  return {
+    visible: input.visible ?? DANMAKU_DEFAULTS.visible,
+    opacity: clamp(input.opacity, 0, 1, DANMAKU_DEFAULTS.opacity),
+    fontSize: clamp(input.fontSize, 12, 48, DANMAKU_DEFAULTS.fontSize),
+    speed: clamp(input.speed, 1, 10, DANMAKU_DEFAULTS.speed),
+    blocklist: Array.isArray(input.blocklist)
+      ? input.blocklist.filter((word) => typeof word === "string" && word.trim())
+      : [],
+  };
+}

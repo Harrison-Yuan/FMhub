@@ -11,7 +11,7 @@
 //   - 允许 HTTP/2 连接复用，避免每个分片重新握手
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -160,7 +160,6 @@ async fn fetch_block(
     stream: &str,
     target_url: &str,
     referer_header: &str,
-    origin_header: &str,
     extra_headers: &[(String, String)],
     index: usize,
     total: Option<u64>,
@@ -172,21 +171,19 @@ async fn fetch_block(
             (first, first + BLOCK_SIZE as u64 - 1)
         }
     };
-    let resp = send_with_tls_fallback(|client| {
-        let mut request = client
-            .request(Method::GET, target_url)
-            .header("Referer", referer_header)
-            .header("Origin", origin_header)
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes={start}-{end}"));
-        for (name, value) in extra_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        request
-    })
+    let resp = match send_media_request(
+        Method::GET,
+        target_url,
+        referer_header,
+        extra_headers,
+        Some(&format!("bytes={start}-{end}")),
+        None,
+    )
     .await
-    .ok()?;
+    {
+        Ok(response) => response,
+        Err(_) => return None,
+    };
     let status = resp.status().as_u16();
     if status == 416 {
         // 缓存里的总长度已不可信（文件变更），作废该流的元信息
@@ -213,7 +210,6 @@ async fn serve_range_from_cache(
     writer: &mut OwnedWriteHalf,
     target_url: &str,
     referer_header: &str,
-    origin_header: &str,
     hdr_b64: Option<&str>,
     extra_headers: &[(String, String)],
     request_range: &str,
@@ -233,7 +229,7 @@ async fn serve_range_from_cache(
             if !(spec == "0-" || spec.starts_with("0-")) {
                 return false;
             }
-            match fetch_block(&stream, target_url, referer_header, origin_header, extra_headers, 0, None).await {
+            match fetch_block(&stream, target_url, referer_header, extra_headers, 0, None).await {
                 Some((bytes, total, _, content_type)) if total > 0 && total <= BLOCK_MAX_FILE => {
                     block_put(&stream, 0, bytes);
                     let meta = BlockMeta {
@@ -266,7 +262,6 @@ async fn serve_range_from_cache(
             &stream,
             target_url,
             referer_header,
-            origin_header,
             extra_headers,
             index,
             Some(meta.total),
@@ -415,6 +410,151 @@ fn origin_of(url: &str) -> String {
         }
     }
     url.trim_end_matches('/').to_string()
+}
+
+// ── Referer 策略 ──────────────────────────────────────────────────────────────
+//
+// 采集站的 CDN 对 Referer 的要求并不统一：有的要求来源站页面，有的只认自家域名，
+// 有的反而拒绝任何 Referer。首次按调用方给的 Referer 请求，命中 403/404/410 时
+// 依次退化到「媒体自身域名根」与「不带 Referer」，并把有效策略按主机记下来，
+// 后续同主机请求（HLS 分片尤其多）直接用，不再每段都吃一次 403。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefererMode {
+    Given,
+    MediaOrigin,
+    Bare,
+}
+
+const REFERER_MODES: [RefererMode; 3] = [
+    RefererMode::Given,
+    RefererMode::MediaOrigin,
+    RefererMode::Bare,
+];
+const REFERER_MODE_TTL: Duration = Duration::from_secs(30 * 60);
+
+static LEARNED_MODES: OnceLock<Mutex<HashMap<String, (RefererMode, Instant)>>> = OnceLock::new();
+
+fn learned_modes() -> &'static Mutex<HashMap<String, (RefererMode, Instant)>> {
+    LEARNED_MODES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn learned_mode(host: &str) -> Option<RefererMode> {
+    learned_modes()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(host)
+                .filter(|(_, at)| at.elapsed() < REFERER_MODE_TTL)
+                .map(|(mode, _)| *mode)
+        })
+}
+
+fn remember_mode(host: &str, mode: RefererMode) {
+    let Ok(mut map) = learned_modes().lock() else {
+        return;
+    };
+    if map.len() >= 128 && !map.contains_key(host) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(key, _)| key.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(host.to_string(), (mode, Instant::now()));
+}
+
+fn host_of_url(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|value| value.to_string()))
+        .unwrap_or_default()
+}
+
+/// 上游请求失败：网络/传输错误，或所有 Referer 策略都被拒绝
+pub enum MediaRequestError {
+    Transport(reqwest::Error),
+    Unreachable,
+}
+
+impl MediaRequestError {
+    pub fn message(&self) -> String {
+        match self {
+            MediaRequestError::Transport(error) => error.to_string(),
+            MediaRequestError::Unreachable => "no upstream attempt".to_string(),
+        }
+    }
+}
+
+/// 按 Referer 策略发起请求：首个未被拒绝的响应直接返回，
+/// 学到的有效策略按主机缓存，供后续同主机请求复用。
+async fn send_media_request(
+    method: Method,
+    target_url: &str,
+    referer_header: &str,
+    extra_headers: &[(String, String)],
+    range: Option<&str>,
+    if_range: Option<&str>,
+) -> Result<reqwest::Response, MediaRequestError> {
+    let host = host_of_url(target_url);
+    let media_origin = format!("{}/", origin_of(target_url));
+    let learned = learned_mode(&host);
+    let mut order: Vec<RefererMode> = Vec::with_capacity(REFERER_MODES.len());
+    if let Some(mode) = learned {
+        order.push(mode);
+    }
+    for mode in REFERER_MODES {
+        if !order.contains(&mode) {
+            order.push(mode);
+        }
+    }
+    // 已知有效策略时全部试完；否则最多两种，避免坏源把一次请求拖成三跳
+    let max_attempts = if learned.is_some() { order.len() } else { 2 };
+
+    let mut last_rejected: Option<reqwest::Response> = None;
+    for (attempt, mode) in order.into_iter().take(max_attempts).enumerate() {
+        let resp = send_with_tls_fallback(|client| {
+            let mut request = client
+                .request(method.clone(), target_url)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity");
+            match mode {
+                RefererMode::Given => {
+                    request = request
+                        .header("Referer", referer_header)
+                        .header("Origin", origin_of(referer_header));
+                }
+                RefererMode::MediaOrigin => {
+                    request = request
+                        .header("Referer", media_origin.as_str())
+                        .header("Origin", media_origin.as_str());
+                }
+                RefererMode::Bare => {}
+            }
+            if let Some(value) = range {
+                request = request.header("Range", value);
+            }
+            if let Some(value) = if_range {
+                request = request.header("If-Range", value);
+            }
+            for (name, value) in extra_headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            request
+        })
+        .await
+        .map_err(MediaRequestError::Transport)?;
+
+        let status = resp.status().as_u16();
+        if matches!(status, 403 | 404 | 410) {
+            last_rejected = Some(resp);
+            continue;
+        }
+        if attempt > 0 || mode != RefererMode::Given {
+            remember_mode(&host, mode);
+        }
+        return Ok(resp);
+    }
+    // 全部被拒绝：原样回传最后一次响应，保留状态码语义给播放器与日志
+    last_rejected.ok_or(MediaRequestError::Unreachable)
 }
 
 fn status_line(status: u16) -> String {
@@ -590,7 +730,6 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
     } else {
         referer.clone()
     };
-    let origin_header = origin_of(&referer_header);
     let hdr_b64 = hdr.map(|value| percent_decode(&value)).filter(|v| !v.is_empty());
     let extra_headers = hdr_b64
         .as_deref()
@@ -620,7 +759,6 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
                 &mut writer,
                 &target_url,
                 &referer_header,
-                &origin_header,
                 hdr_b64.as_deref(),
                 &extra_headers,
                 range,
@@ -632,37 +770,25 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
         }
     }
 
-    // ── 请求上游 ──
+    // ── 请求上游（Referer 策略被拒时自动退化） ──
     let upstream_method = if method == "HEAD" {
         Method::HEAD
     } else {
         Method::GET
     };
-    let resp = match send_with_tls_fallback(|client| {
-        let mut request = client
-            .request(upstream_method.clone(), &target_url)
-            .header("Referer", &referer_header)
-            .header("Origin", &origin_header)
-            .header("Accept", "*/*")
-            // 不做压缩协商：代理直接转发原始字节，避免忘记透传 Content-Encoding
-            .header("Accept-Encoding", "identity");
-        if let Some(range) = request_range.as_deref() {
-            request = request.header("Range", range);
-        }
-        if let Some(if_range) = request_if_range.as_deref() {
-            request = request.header("If-Range", if_range);
-        }
-        // 额外请求头（如 CDN 鉴权 x-cdn-auth / x-cdn-app）
-        for (name, value) in &extra_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        request
-    })
+    let resp = match send_media_request(
+        upstream_method,
+        &target_url,
+        &referer_header,
+        &extra_headers,
+        request_range.as_deref(),
+        request_if_range.as_deref(),
+    )
     .await
     {
         Ok(response) => response,
         Err(error) => {
-            eprintln!("[proxy] upstream error: {} ({})", target_url, error);
+            eprintln!("[proxy] upstream error: {} ({})", target_url, error.message());
             let _ = write_empty(&mut writer, 502).await;
             return;
         }
@@ -898,20 +1024,9 @@ async fn fetch_text(
     if !cfg!(test) && is_forbidden_target(url) {
         return None;
     }
-    let resp = send_with_tls_fallback(|client| {
-        let mut request = client
-            .request(Method::GET, url)
-            .header("Referer", referer)
-            .header("Origin", origin_of(referer))
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity");
-        for (name, value) in extra_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        request
-    })
-    .await
-    .ok()?;
+    let resp = send_media_request(Method::GET, url, referer, extra_headers, None, None)
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -954,20 +1069,9 @@ async fn fetch_cached(
     if let Some(entry) = cache_lookup(&key) {
         return Some(entry);
     }
-    let resp = send_with_tls_fallback(|client| {
-        let mut request = client
-            .request(Method::GET, url)
-            .header("Referer", referer)
-            .header("Origin", origin_of(referer))
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity");
-        for (name, value) in extra_headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        request
-    })
-    .await
-    .ok()?;
+    let resp = send_media_request(Method::GET, url, referer, extra_headers, None, None)
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -1029,16 +1133,8 @@ async fn warm_first_block(
     if cache::meta_get(&stream).is_some() {
         return true;
     }
-    let Some((bytes, total, _, content_type)) = fetch_block(
-        &stream,
-        url,
-        referer,
-        &origin_of(referer),
-        extra_headers,
-        0,
-        None,
-    )
-    .await
+    let Some((bytes, total, _, content_type)) =
+        fetch_block(&stream, url, referer, extra_headers, 0, None).await
     else {
         return false;
     };
@@ -1182,64 +1278,46 @@ async fn probe_line(spec: &LineSpec) -> race::ProbeResult {
         .filter(|value| !value.trim().is_empty())
         .map(decode_extra_headers)
         .unwrap_or_default();
-    let origin = origin_of(&referer);
     let started = Instant::now();
-    let attempt = |method: Method, range: Option<&str>| {
-        let url = spec.url.clone();
-        let referer = referer.clone();
-        let origin = origin.clone();
-        let extra = extra.clone();
-        let range = range.map(|value| value.to_string());
-        async move {
-            send_with_tls_fallback(move |client| {
-                let mut request = client
-                    .request(method.clone(), url.as_str())
-                    .header("Referer", referer.as_str())
-                    .header("Origin", origin.as_str())
-                    .header("Accept", "*/*")
-                    .header("Accept-Encoding", "identity");
-                if let Some(value) = range.as_deref() {
-                    request = request.header("Range", value);
-                }
-                for (name, value) in &extra {
-                    request = request.header(name.as_str(), value.as_str());
-                }
-                request
-            })
-            .await
-        }
+    let unreachable = |status: u16| race::ProbeResult {
+        ok: false,
+        latency_ms: started.elapsed().as_millis() as u64,
+        accept_ranges: false,
+        size: 0,
+        status,
     };
 
-    let mut resp = match attempt(Method::HEAD, None).await {
+    // 先 HEAD；被拒或不被支持时退化为首字节 GET（顺带验证 Range）
+    let mut resp = match send_media_request(
+        Method::HEAD,
+        &spec.url,
+        &referer,
+        &extra,
+        None,
+        None,
+    )
+    .await
+    {
         Ok(resp) => resp,
-        Err(_) => {
-            return race::ProbeResult {
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                accept_ranges: false,
-                size: 0,
-                status: 0,
-            }
-        }
+        Err(_) => return unreachable(0),
     };
     let mut status = resp.status().as_u16();
-    // 有些 CDN 不认 HEAD：退化为首字节 GET
-    if status >= 400 || status == 405 {
-        drop(resp);
-        match attempt(Method::GET, Some("bytes=0-1")).await {
+    if status >= 400 {
+        match send_media_request(
+            Method::GET,
+            &spec.url,
+            &referer,
+            &extra,
+            Some("bytes=0-1"),
+            None,
+        )
+        .await
+        {
             Ok(next) => {
                 resp = next;
                 status = resp.status().as_u16();
             }
-            Err(_) => {
-                return race::ProbeResult {
-                    ok: false,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    accept_ranges: false,
-                    size: 0,
-                    status,
-                }
-            }
+            Err(_) => return unreachable(status),
         }
     }
     let accept_ranges = status == 206
@@ -1355,19 +1433,22 @@ mod tests {
         (at % 251) as u8
     }
 
-    /// 启动一个 mock 上游，返回（base 地址, 该实例的 `/big.mp4` 请求计数）
+    /// 启动一个 mock 上游，返回（base 地址, 该实例的请求计数）
     async fn spawn_upstream() -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{}", addr);
         let hits = Arc::new(AtomicUsize::new(0));
         let counted = hits.clone();
         tokio::spawn(async move {
             let hits = counted;
+            let origin = origin;
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
                 let hits = hits.clone();
+                let origin = origin.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let Ok(n) = socket.read(&mut buf).await else {
@@ -1387,9 +1468,36 @@ mod tests {
                         .nth(1)
                         .and_then(|rest| rest.split("\r\n").next())
                         .map(|value| value.trim().to_string());
+                    let referer = lower
+                        .split("referer: ")
+                        .nth(1)
+                        .and_then(|rest| rest.split("\r\n").next())
+                        .map(|value| value.trim().to_string())
+                        .unwrap_or_default();
                     let has_range = range.is_some();
                     // (响应头, 响应体)
                     let (head, body): (String, Vec<u8>) = match path.as_str() {
+                        // 只认「媒体自身域名根」作为 Referer 的 CDN
+                        "/media-origin.mp4" => {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let expected = format!("{origin}/");
+                            if referer != expected {
+                                (
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        .to_string(),
+                                    Vec::new(),
+                                )
+                            } else {
+                                let body = if is_head { Vec::new() } else { vec![b'o'; 64] };
+                                let declared = if is_head { 64 } else { body.len() };
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                                    ),
+                                    body,
+                                )
+                            }
+                        }
                         "/index.m3u8" => {
                             let text = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg.ts\n";
                             let body = if is_head { Vec::new() } else { text.as_bytes().to_vec() };
@@ -1695,5 +1803,41 @@ mod tests {
         let stats = stats();
         assert!(stats.port > 0);
         assert!(!stats.hosts.is_empty());
+    }
+
+    /// CDN 拒绝调用方 Referer 时自动退化为「媒体自身域名根」，并按主机记住该策略
+    #[tokio::test]
+    async fn retries_with_media_origin_referer_and_remembers() {
+        let (port, token) = ensure_proxy().await;
+        let (upstream, hits) = spawn_upstream().await;
+        let client = test_client();
+        let target = format!("{upstream}/media-origin.mp4");
+        let before = hits.load(Ordering::SeqCst);
+
+        // 第一次 HEAD：调用方 Referer 被 403，退化到媒体自身域名后成功
+        let resp = client
+            .request(Method::HEAD, proxy_request_url(port, &target, Some(&token)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 2,
+            "首次应经历一次 403 再重试成功"
+        );
+
+        // 第二次 HEAD：直接使用记住的策略，只打一次上游
+        let resp = client
+            .request(Method::HEAD, proxy_request_url(port, &target, Some(&token)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 3,
+            "学过策略后不应再吃 403"
+        );
     }
 }
