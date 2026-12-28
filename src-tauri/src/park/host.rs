@@ -189,11 +189,11 @@ impl ParkHost {
         let reqwest_method =
             reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| Error::Config)?;
 
-        // 构造请求（客户端每次尝试都重新 build）
-        let build = |client: &reqwest::Client| {
+        // 构造请求（客户端与超时每次尝试都重新决定）
+        let build = |client: &reqwest::Client, budget: Duration| {
             let mut req = client
                 .request(reqwest_method.clone(), &url)
-                .timeout(timeout);
+                .timeout(budget);
             if let Some(headers) = args["headers"].as_object() {
                 for (name, value) in headers {
                     if let Some(s) = value.as_str() {
@@ -216,29 +216,40 @@ impl ParkHost {
         };
 
         call.check()?;
-        // 依次试「已学到的通道 → 另一条通道」，每条再分严格 / 宽松证书。
+        // 先按「严格证书」把所有通道试一遍，实在没有一条通道能严格握手，才允许宽松证书。
+        // 顺序不能反过来：国内直连被运营商劫持时（反诈提示页 / 强制门户）返回的是自签证书，
+        // 宽松模式会「成功」拿到一张假页面，还会把直连记成可用通道，真正把能用的代理通道挤掉。
         // 只有传输层失败才换通道：HTTP 403/500 原样交回插件，由它自己判断
         let proxy_available = fm_core::net::proxy_is_enabled();
         let allow_insecure = fm_core::client::allow_insecure_tls();
         let order = attempt_order(&self.owner, self.prefers_proxy(), proxy_available);
+        let mut attempts: Vec<(Channel, bool)> =
+            order.iter().copied().map(|channel| (channel, false)).collect();
+        if allow_insecure {
+            attempts.extend(order.iter().copied().map(|channel| (channel, true)));
+        }
         let mut last_error: Option<(Channel, reqwest::Error)> = None;
         let mut response: Option<(reqwest::Response, Channel)> = None;
-        for channel in order {
-            let strict = build(client_for(channel, false))?;
-            match self.io.block_on(async { strict.send().await }) {
+        let mut loose_tls = false;
+        let total = attempts.len();
+        for (index, (channel, permissive)) in attempts.into_iter().enumerate() {
+            // 把剩余预算均分给还没试的通道：否则第一条通道（直连被黑洞化时最慢）
+            // 会把整个调用超时吃干，真正能用的兜底通道一次机会都拿不到
+            let remaining = timeout.min(call.remaining());
+            let left = (total - index) as u32;
+            let budget = if left <= 1 {
+                remaining
+            } else {
+                remaining
+                    .div_f64(left as f64)
+                    .max(Duration::from_millis(1_500))
+                    .min(remaining)
+            };
+            let request = build(client_for(channel, permissive), budget)?;
+            match self.io.block_on(async { request.send().await }) {
                 Ok(resp) => {
                     response = Some((resp, channel));
-                    break;
-                }
-                Err(error) => last_error = Some((channel, error)),
-            }
-            if !allow_insecure {
-                continue;
-            }
-            let permissive = build(client_for(channel, true))?;
-            match self.io.block_on(async { permissive.send().await }) {
-                Ok(resp) => {
-                    response = Some((resp, channel));
+                    loose_tls = permissive;
                     break;
                 }
                 Err(error) => last_error = Some((channel, error)),
@@ -259,6 +270,12 @@ impl ParkHost {
             }
         };
         remember_channel(&self.owner, used);
+        if loose_tls {
+            eprintln!(
+                "[park] {} 走通道 {used:?} 但证书校验不通过，结果可能被劫持或站点证书不规范",
+                self.owner
+            );
+        }
         let status = response.status().as_u16();
         let final_url = response.url().to_string();
         let headers: Map<String, Value> = response
@@ -372,9 +389,14 @@ impl Capabilities for ParkHost {
 
     fn configure(&self, manifest: &Value) {
         self.set_allowed_domains(manifest);
-        self.prefers_proxy.store(
-            manifest["network"]["vpnHint"].as_bool().unwrap_or(false),
-            Ordering::Relaxed,
-        );
+        // 插件脚本是上游产物（版本随时会被替换），本地接入经验取并集兜底：
+        // 黄果的 manifest 没写 vpnHint，但 huangguoai.com 国内直连会被运营商劫持成假页面
+        let manifest_hint = manifest["network"]["vpnHint"].as_bool().unwrap_or(false);
+        let local_hint = crate::park::PLUGINS
+            .iter()
+            .find(|p| p.key == self.owner)
+            .is_some_and(|p| p.prefers_proxy);
+        self.prefers_proxy
+            .store(manifest_hint || local_hint, Ordering::Relaxed);
     }
 }

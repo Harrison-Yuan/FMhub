@@ -47,10 +47,14 @@ struct PluginDef {
 
 /// 已接入的短剧源：4 个 AI 短剧站（来自 Hentai-Park / assets/sources）为主，
 /// 红果官网公开源排最后 —— 它只公开每部剧前几集，不是完整资源。
+///
+/// `prefers_proxy` 是本地接入经验（与 manifest 的 vpnHint 取并集）：
+/// 黄果的 manifest 没标 vpnHint，但 huangguoai.com 在国内直连会被运营商
+/// 重定向到「国家反诈中心」提示页（自签证书），必须走代理才拿得到真站点。
 const PLUGINS: &[PluginDef] = &[
     PluginDef { key: "huangdou", name: "黄豆短剧", script: include_str!("../../park-sources/huangdou.js"), prefers_proxy: true },
     PluginDef { key: "drama91", name: "91短剧", script: include_str!("../../park-sources/drama91.js"), prefers_proxy: true },
-    PluginDef { key: "huangguo", name: "黄果短剧", script: include_str!("../../park-sources/huangguo.js"), prefers_proxy: false },
+    PluginDef { key: "huangguo", name: "黄果短剧", script: include_str!("../../park-sources/huangguo.js"), prefers_proxy: true },
     PluginDef { key: "rouvideo-drama", name: "肉视频短剧", script: include_str!("../../park-sources/rouvideo-drama.js"), prefers_proxy: true },
     PluginDef { key: "hongguo", name: "红果短剧", script: include_str!("../../park-sources/hongguo.js"), prefers_proxy: false },
 ];

@@ -219,6 +219,7 @@ pub async fn search_video(
         let api_base = api_base.clone();
         let search_url = search_url.clone();
         let keyword = kw.clone();
+        let category = cat_name.clone();
         let token = token.clone();
         let semaphore = semaphore.clone();
         tokio::spawn(async move {
@@ -231,7 +232,8 @@ pub async fn search_video(
             if token.is_cancelled() {
                 return;
             }
-            let mut result = fetch_source(&name, &search_url, &api_base, &keyword).await;
+            let mut result =
+                fetch_source(&name, &search_url, &api_base, &keyword, category.as_deref()).await;
             // 兜底：个别源不支持 ac=detail 列表，退回 ac=list
             let need_fallback = match &result {
                 Ok(items) => items.is_empty(),
@@ -239,7 +241,8 @@ pub async fn search_video(
             };
             if need_fallback && search_url.contains("ac=detail") && !token.is_cancelled() {
                 let list_url = search_url.replace("ac=detail", "ac=list");
-                result = fetch_source(&name, &list_url, &api_base, &keyword).await;
+                result =
+                    fetch_source(&name, &list_url, &api_base, &keyword, category.as_deref()).await;
             }
             if token.is_cancelled() {
                 return;
@@ -408,6 +411,7 @@ async fn fetch_source(
     url: &str,
     api_base: &str,
     keyword: &str,
+    category: Option<&str>,
 ) -> Result<Vec<VideoItem>, String> {
     let enrich = !keyword.is_empty();
     // 由 client 统一处理通道与健康状态：直连优先，被墙的源自动回退系统代理
@@ -433,9 +437,29 @@ async fn fetch_source(
         let list_len = ac.list.as_ref().map(|l| l.len()).unwrap_or(0);
         eprintln!("[fetch] '{}' JSON OK, list items: {}", name, list_len);
         if let Some(list) = ac.list {
-            let mut out: Vec<VideoItem> = list
+            // 分类浏览时剔除源自己标成别的分类的条目：type_id 各家自定义，
+            // 静态兜底猜错就会把「香港剧」当成「动漫」显示出来
+            let named: Vec<_> = list
                 .into_iter()
                 .filter(|i| i.vod_name.as_deref().is_some_and(|n| !n.is_empty()))
+                .collect();
+            let off_category = named.iter().filter(|i| {
+                category.is_some_and(|cat| categories::category_mismatch(cat, i.type_name.as_deref()))
+            }).count();
+            if off_category > 0 {
+                eprintln!(
+                    "[fetch] '{}' 剔除 {} 条不属于「{}」分类的结果",
+                    name,
+                    off_category,
+                    category.unwrap_or("")
+                );
+            }
+            let mut out: Vec<VideoItem> = named
+                .into_iter()
+                .filter(|i| {
+                    !category
+                        .is_some_and(|cat| categories::category_mismatch(cat, i.type_name.as_deref()))
+                })
                 .map(|i| {
                     let from = i.vod_play_from.unwrap_or_default();
                     let urls = i.vod_play_url.unwrap_or_default();
@@ -734,5 +758,23 @@ mod tests {
         assert!(second.is_cancelled());
         assert!(same.is_cancelled());
         assert!(!is_current_session("test-session-2"));
+    }
+
+    #[test]
+    fn items_carry_declared_category_for_browsing_filter() {
+        // 火狐的 ac=list：type_id 4 在它那儿是「香港剧」，动漫浏览时必须剔除
+        let text = r#"{"list":[
+            {"vod_name":"飞常日志2","type_id":4,"type_name":"香港剧"},
+            {"vod_name":"仙逆","type_id":17,"type_name":"动漫"},
+            {"vod_name":"无名条目"}
+        ]}"#;
+        let ac: AppleCmsResponse = serde_json::from_str(text).expect("分类字段不该影响解析");
+        let list = ac.list.unwrap();
+        let dropped = |i: &crate::models::AppleCmsItem| {
+            categories::category_mismatch("动漫", i.type_name.as_deref())
+        };
+        assert!(dropped(&list[0]), "香港剧不该出现在动漫分类里");
+        assert!(!dropped(&list[1]));
+        assert!(!dropped(&list[2]), "源没回报分类时保留");
     }
 }

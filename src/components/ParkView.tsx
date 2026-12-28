@@ -273,7 +273,7 @@ export function ParkView({
       ) : failed || sources.length === 0 ? (
         <EmptyState
           title="暂时没有可用的短剧源"
-          hint="请检查网络后重试。黄豆 / 91 / 肉视频通常需要开启代理，黄果与红果可直连；系统会自动先试直连、不通再走代理。"
+          hint="请检查网络后重试。黄豆 / 91 / 黄果 / 肉视频通常需要开启代理，红果官网可直连；每个源都优先走证书可信的通道，直连不通或被运营商劫持时自动改走代理。"
           action={{ label: "重试", onClick: onRetry }}
         />
       ) : groups.length > 0 ? (

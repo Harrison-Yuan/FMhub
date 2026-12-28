@@ -19,7 +19,7 @@ use crate::models::{AppleCmsResponse, SourceDef};
 use crate::source_handlers;
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
@@ -178,6 +178,80 @@ pub fn static_type_id_for_name(cat_name: &str) -> Option<i32> {
         .map(|(tid, _)| *tid)
 }
 
+// ─── 结果分类校验 ────────────────────────────────────────────────────────
+//
+// 采集源的 type_id 各家自定义，静态兜底只能猜标准值（1 电影 / 2 电视剧 /
+// 3 综艺 / 4 动漫）。猜错时源会老老实实按自己的 id 返回内容，于是「动漫」里
+// 出现香港剧、「电影」里出现短剧。这里用条目自带的 type_name 做家族比对：
+// 只在「明显属于另一个家族」时剔除，判断不了就保留，宁滥勿缺。
+
+/// 四大内容家族
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Movie,
+    Series,
+    Variety,
+    Anime,
+}
+
+/// 分类名 → 家族关键词（一条名称可能同时命中多个，如「动画电影」）
+fn families_of(name: &str) -> Vec<Family> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if ["动漫", "动画", "漫剧", "番剧", "二次元", "国漫", "日漫", "OVA"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        out.push(Family::Anime);
+    }
+    // 「剧」覆盖 连续剧 / 国产剧 / 韩剧 / 美剧 / 短剧 / 爽剧 等
+    if n.contains('剧') {
+        out.push(Family::Series);
+    }
+    if n.contains("电影") || n.contains("影片") || n.ends_with('片') {
+        out.push(Family::Movie);
+    }
+    if ["综艺", "真人秀", "脱口秀", "相声", "小品", "戏曲", "演唱会", "晚会", "体育", "赛事", "音乐"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        out.push(Family::Variety);
+    }
+    out
+}
+
+/// 请求的分类对应的家族；无法唯一确定（如「动画片」既是动漫也是电影）时返回 None，交给源自己决定
+fn target_family(cat_name: &str) -> Option<Family> {
+    let name = mapping::resolve_display_name(cat_name.trim());
+    let direct = match name {
+        "电影" | "电影片" => Some(Family::Movie),
+        "电视剧" | "连续剧" | "短剧" => Some(Family::Series),
+        "综艺" | "综艺片" => Some(Family::Variety),
+        "动漫" | "动漫片" => Some(Family::Anime),
+        _ => None,
+    };
+    direct.or_else(|| {
+        let set = families_of(name);
+        if set.len() == 1 { set.first().copied() } else { None }
+    })
+}
+
+/// 条目声明的分类是否与请求分类明显不同族（true = 应剔除）
+pub fn category_mismatch(cat_name: &str, item_type_name: Option<&str>) -> bool {
+    let Some(raw) = item_type_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false; // 源不回报分类：无从判断，保留
+    };
+    let Some(target) = target_family(cat_name) else {
+        return false;
+    };
+    let item = families_of(mapping::resolve_display_name(raw));
+    // 条目名称没命中任何家族关键词时同样保留，避免误杀小众分类
+    !item.is_empty() && !item.contains(&target)
+}
+
 // ─── 构建映射（由 fetch_categories 调用） ────────────────────────────────
 
 #[derive(Serialize, Clone)]
@@ -241,10 +315,16 @@ pub async fn build_mapping(sources: &[SourceDef]) -> Vec<CatDisplayItem> {
         }
     };
 
+    // 已成功读到分类表的源：它们的分类集合是已知的，不该再猜标准 id
+    let mut declared: HashSet<String> = HashSet::new();
+
     for (src, classes) in results {
         let Some(classes) = classes else {
             continue;
         };
+        if !classes.is_empty() {
+            declared.insert(src.url.clone());
+        }
 
         // 先建立「源内 type_id → 显示名」索引，再解析子分类的父级
         let mut id_to_name: HashMap<i32, String> = HashMap::new();
@@ -291,11 +371,18 @@ pub async fn build_mapping(sources: &[SourceDef]) -> Vec<CatDisplayItem> {
     }
 
     // ── 4. 为核心分类填充每源具体 type_id ──
+    //
+    // 只给「class 接口没拿到」的源猜标准 id。已经报过自己分类表的源，
+    // 缺某个分类就是真没有，硬套标准 id 会串到别的分类上去
+    // （例如火狐 1=电视剧、17=动漫，套标准 4 会返回一堆香港剧）。
     for (tid, tname) in mapping::CORE_CATEGORIES {
         let name = tname.to_string();
         if let Some(src_map) = per_src.get_mut(&name) {
             src_map.retain(|k, v| !k.is_empty() && *v != 0);
             for src in sources {
+                if declared.contains(&src.url) {
+                    continue;
+                }
                 src_map.entry(src.url.clone()).or_insert(*tid);
             }
         }
@@ -395,5 +482,34 @@ mod tests {
         assert_eq!(static_type_id_for_name("国产剧"), Some(12));
         assert_eq!(static_type_id_for_name("不存在的分类"), None);
         assert_eq!(lookup_cat_name(1).as_deref(), Some("电影"));
+    }
+
+    #[test]
+    fn off_family_items_are_dropped_from_category_browsing() {
+        // 火狐把 type_id 4 用作「香港剧」，猜成标准的动漫(4) 就会串类
+        assert!(category_mismatch("动漫", Some("香港剧")));
+        assert!(category_mismatch("动漫", Some("国产剧")));
+        assert!(category_mismatch("电影", Some("短剧")));
+        assert!(category_mismatch("电视剧", Some("欧美动漫")));
+        assert!(category_mismatch("动漫", Some("体育赛事")));
+    }
+
+    #[test]
+    fn same_family_and_unknown_items_are_kept() {
+        // 别名 / 子分类 / 二级名称
+        assert!(!category_mismatch("动漫", Some("动漫片")));
+        assert!(!category_mismatch("动漫", Some("国产动漫")));
+        assert!(!category_mismatch("电视剧", Some("台湾剧")));
+        assert!(!category_mismatch("连续剧", Some("韩剧")));
+        assert!(!category_mismatch("综艺", Some("戏曲")));
+        // 跨家族的复合名称（动画电影）两边都算，不误杀
+        assert!(!category_mismatch("电影", Some("动画电影")));
+        assert!(!category_mismatch("动漫", Some("动画电影")));
+        // 判断不了的一律保留
+        assert!(!category_mismatch("动漫", None));
+        assert!(!category_mismatch("动漫", Some("  ")));
+        assert!(!category_mismatch("动漫", Some("有声小说")));
+        assert!(!category_mismatch("动画片", Some("香港剧")));
+        assert!(!category_mismatch("神婆探案", Some("香港剧")));
     }
 }

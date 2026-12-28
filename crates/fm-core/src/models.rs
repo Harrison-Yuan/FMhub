@@ -135,6 +135,13 @@ pub struct AppleCmsItem {
     pub vod_score: Option<f64>,
     pub vod_year: Option<String>,
     pub vod_area: Option<String>,
+    /// 条目自己声明的分类 id / 分类名。
+    /// 分类浏览时用来剔除「源把别的分类的内容塞进当前分类」的串类结果
+    /// （例如火狐的 type_id 4 是香港剧，不是标准的动漫）。
+    #[serde(default)]
+    pub type_id: Option<i32>,
+    #[serde(default)]
+    pub type_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
