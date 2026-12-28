@@ -33,6 +33,7 @@
   <a href="#screenshots">截图</a> ·
   <a href="#tv-mode">TV 模式</a> ·
   <a href="#android-tv">Android TV</a> ·
+  <a href="#android-手机">Android 手机</a> ·
   <a href="#download">下载</a> ·
   <a href="#quick-start">快速开始</a> ·
   <a href="#tech-stack">技术栈</a> ·
@@ -47,7 +48,7 @@
 
 - **多源聚合搜索** — 并行查询十余家 Apple CMS 资源站，结果按片名去重分组、按相关性排序
 - **增量返回** — 先到先返，首批结果立即展示，后续源通过事件逐步追加，无需等待全部返回
-- **分类发现** — 电影、电视剧、综艺、动漫、短剧五大类，二级分类由各源 `class` 接口动态构建（跨源 type_id 不通用，静态表只做兜底）；「全部」视图分批并发各二级分类、到一批画一批，首屏结果短期缓存，切走再回来不会刷成空白；分类浏览还会按条目自己声明的分类做家族比对，源把「香港剧」挂在标准 `t=4` 上时不会再混进动漫
+- **分类发现** — 电影、电视剧、综艺、动漫四大类，各源 `class` 接口动态构建分类表并落 SQLite（跨源 type_id 不通用，静态标准表只做兜底，逐源限时、学到一个存一个）；采集站的片子只挂在叶子分类上，浏览一级分类会被展开成该源自己的叶子分类并按源序与页码轮转，后端一次调用即聚合多源；同义分类名（国产剧 / 内地剧 / 大陆剧）先归一再翻译；分类浏览按条目自己声明的分类做家族比对，源把「香港剧」挂在标准 `t=4` 上时不会再混进动漫
 - **短剧频道** — 黄豆 / 91 / 黄果 / 肉视频 4 个 AI 短剧插件源在前，红果短剧官网公开源排最后（官网只公开每部剧前几集，详情页会明确提示）；所有源始终列出，能不能打开取决于网络通道试探结果，不再按代理状态隐藏
 - **首页热播精选** — 按各源播放热度排出横向榜单条，海报卡片带排名徽标与更新备注
 - **ArtPlayer 播放器** — 倍速、画中画、截图、AirPlay、清晰度档位（自动 / 1080P / 720P / 480P / 兼容，HLS 有界降档）；m3u8 走 hls.js（worker + 大缓冲），失败自动回退原生；解析器同时支持 MP4 等直链
@@ -67,7 +68,8 @@
 - **扩展源运行时** — 以 QuickJS 沙箱加载插件脚本接入额外视频源，常驻引擎池复用（冷启动 4.8s → 复用 409ms）；请求走「能直连就绝不绕代理」的双通道试探，用户开了代理时国内站也不会被绕到海外出口，验证可用的通道按插件记忆
 - **无限滚动** — 分组卡片按页分片渲染，滚动到底自动追加，进入详情时暂停后台翻页
 - **TV 模式** — 一键切换 10-foot 大屏界面，控件放大、卡片自适应栅格；方向键即可完成选片、选集与播放，遥控器按键与键盘等价
-- **Android TV 版** — 电视盒子 APK（arm64 / armv7），首启默认 TV 模式，侧载即用
+- **Android TV 版** — 电视盒子 APK（arm64 / armv7），首启默认 TV 模式，带 LEANBACK 桌面入口，侧载即用
+- **Android 手机版** — 同一份代码的手机 APK：顶部横滑分类导航、详情页播放器在上 / 选集在下，按触屏与窄屏自动切换，不会默认套上 10-foot 界面
 - **深色玻璃界面** — 视觉基线对齐 meetra 官网：近黑底、玻璃面板、发丝边与靛蓝品牌渐变
 
 ## 截图
@@ -92,11 +94,12 @@
 
 ## TV 模式
 
-同一份应用内置大屏模式：桌面端（macOS / Windows）可手动切换，**Android TV 版默认即为 TV 模式**。
+同一份应用内置大屏模式：桌面端（macOS / Windows）可手动切换，**Android TV 盒子上默认即为 TV 模式**（手机不会自动进入，见下）。
 
 **进入方式**
 
 - Android TV（电视盒子）：首启自动进入，无需任何设置
+- Android 手机：默认普通触屏界面；把手机投屏到电视想放大控件时，用顶部导航右侧的「TV 模式」切过去
 - 桌面端：侧栏底部「TV 模式」按钮，或按 `T` 切换；选择会写入本地，下次启动自动恢复
 - 网页预览调试可用 `?tv=1` 强制开启
 
@@ -123,11 +126,11 @@
 
 ### Android TV（电视盒子）
 
-电视盒子专用 APK 与桌面版一起发布，同一个 Release 里下载 `FM_<version>_android.apk`（universal 包，同时包含 arm64 与 armv7）。
+电视盒子专用 APK 与桌面版一起发布，同一个 Release 里下载 `FM_<version>_android-tv.apk`（universal 包，同时包含 arm64 与 armv7）。
 
 **安装**
 
-1. 下载 APK 到 U 盘，或用电脑 / 手机连线：`adb install FM_<version>_android.apk`
+1. 下载 APK 到 U 盘，或用电脑 / 手机连线：`adb install FM_<version>_android-tv.apk`
 2. 盒子上通过文件管理器安装，需在「设置 → 安全」里允许**未知来源 / 安装外部应用**
 3. 部分定制桌面（当贝、MBOX 等）需在「我的应用」里找到 FM；原生 Android TV 已注册 LEANBACK 入口，会出现在应用行里
 
@@ -138,7 +141,23 @@
 - 遥控器的**物理返回键**由系统处理，会直接退出应用；请用应用内的返回入口或 Esc 映射返回列表
 - 电视盒子一般没有可读的系统代理配置，插件源会先试直连、不通再退回代理，海外站点在盒子上仍可能全部不可用；Apple CMS 聚合搜索与红果短剧官网可直连，不受影响
 
-**构建方式**：推 `v*` tag 时由 [release-android.yml](.github/workflows/release-android.yml) 自动交叉编译（Rust → `aarch64-linux-android` / `armv7-linux-androideabi`）并用 Gradle 打包。签名密钥跑一次 [android-keystore.yml](.github/workflows/android-keystore.yml) 生成并写入仓库 secrets；未配置时用 debug 临时签名（换正式签名需先卸载旧版）。
+**构建方式**：推 `v*` tag 时由 [release-android.yml](.github/workflows/release-android.yml) 以 `tv` / `phone` 两个矩阵任务自动交叉编译（Rust → `aarch64-linux-android` / `armv7-linux-androideabi`）并用 Gradle 打包。两个包的代码与包名完全相同，只在生成的 `AndroidManifest` 上有差别（电视版声明 LEANBACK 入口并把触屏标为可选）。签名密钥跑一次 [android-keystore.yml](.github/workflows/android-keystore.yml) 生成并写入仓库 secrets；未配置时用 debug 临时签名（换正式签名需先卸载旧版）。
+
+### Android 手机
+
+手机版 APK 为 `FM_<version>_android-phone.apk`，与电视版同包名（`com.bqyuan.fm`）、同签名，**装一个即可**，后装的会覆盖前一个并保留观看进度与收藏。
+
+**安装**
+
+1. 手机浏览器打开 Releases 下载 APK，或用电脑连线：`adb install FM_<version>_android-phone.apk`
+2. 系统提示「未知来源」时按引导允许该来源安装即可
+
+**手机版式说明**
+
+- 侧栏变成顶部横滑导航条（分类、短剧、源管理都是胶囊按钮），228px 固定侧栏不再吃掉半个屏幕
+- 详情页改为上下堆叠：播放器在上、选集与线路在下，抽屉占满宽度
+- 结果栅格与卡片间距按窄屏收紧，`100dvh` + 安全区内边距适配刘海屏与浏览器地址栏
+- 判定口径是「有触屏且短边 ≤ 500px」，折叠屏外屏、平板横竖屏切换都会重新判定；平板更想要大屏界面时手动切 TV 模式即可
 
 ## 下载
 
@@ -148,9 +167,10 @@
 |------|------|
 | macOS（Apple Silicon） | `FM_<version>_aarch64.dmg` |
 | Windows（x64） | `FM_<version>_x64-setup.exe` |
-| Android TV（电视盒子） | `FM_<version>_android.apk` |
+| Android TV（电视盒子） | `FM_<version>_android-tv.apk` |
+| Android 手机 | `FM_<version>_android-phone.apk` |
 
-- 每个 Release 附带 `SHA256SUMS-macos.txt` / `SHA256SUMS-windows.txt` / `SHA256SUMS-android.txt`，可用 `shasum -a 256 -c` 校验。
+- 每个 Release 附带 `SHA256SUMS-macos.txt` / `SHA256SUMS-windows.txt` / `SHA256SUMS-android-tv.txt` / `SHA256SUMS-android-phone.txt`，可用 `shasum -a 256 -c` 校验。
 - macOS 未做签名与公证，首次打开如提示「已损坏」，执行：
 
   ```bash

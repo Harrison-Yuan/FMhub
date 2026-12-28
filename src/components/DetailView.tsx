@@ -764,7 +764,7 @@ export function DetailView({
 
   return (
     <div
-      className="relative flex h-screen w-screen flex-col overflow-hidden animate-fade-in"
+      className="app-shell relative flex h-screen w-screen flex-col overflow-hidden animate-fade-in"
       style={{ background: "var(--background)" }}
     >
       {/* ── Main content: left-right layout ── */}
@@ -798,7 +798,7 @@ export function DetailView({
         </button>
 
         {/* ── Left: Player area (flex-1 填充剩余空间) ── */}
-        <div className="flex flex-1 flex-col overflow-hidden">
+        <div className="detail-stage flex flex-1 flex-col overflow-hidden">
           {playing && streamSrc ? (
             <div
               className="relative flex flex-1 items-center justify-center bg-black"
@@ -1236,7 +1236,7 @@ export function DetailView({
         {/* ── Drawer toggle button (absolute 覆盖在播放器上) ── */}
         <button
           onClick={() => setDrawerOpen((v) => !v)}
-          className="group absolute z-30 flex items-center justify-center rounded-l-md transition-all duration-300"
+          className="drawer-toggle group absolute z-30 flex items-center justify-center rounded-l-md transition-all duration-300"
           style={{
             height: 64,
             width: 20,

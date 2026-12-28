@@ -1,6 +1,10 @@
-name: Release Android TV
+name: Release Android
 
-# 与 macOS / Windows 发版共用同一个 tag：推 v* 就顺带产出可直接侧载进电视盒子的 APK。
+# 与 macOS / Windows 发版共用同一个 tag：推 v* 就同时产出两个 APK——
+#   tv    → 电视盒子（遥控器：LEANBACK 入口、不要求触屏）
+#   phone → 手机（触屏：不声明 LEANBACK，走普通桌面入口）
+# 同一份前端代码、同一个包名，两种形态靠运行时自适应（见 src/lib/tv.ts 与
+# App.css 的窄屏版式），差别只在生成的 AndroidManifest。
 on:
   push:
     tags:
@@ -23,10 +27,16 @@ env:
 
 jobs:
   android:
-    name: Android TV (APK)
+    name: Android ${{ matrix.form }} (APK)
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      # 一个形态失败不该拖走另一个产物
+      fail-fast: false
+      matrix:
+        form: [tv, phone]
     env:
+      FORM: ${{ matrix.form }}
       TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
       KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -96,7 +106,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          key: android-arm
+          key: android-arm-${{ matrix.form }}
 
       - name: Install Tauri CLI
         run: npm install -g @tauri-apps/cli@^2
@@ -109,7 +119,16 @@ jobs:
 
       - name: Android build config
         run: |
-          printf '{"identifier":"%s"}' "$ANDROID_PKG" > "$RUNNER_TEMP/tauri.android.conf.json"
+          # RFC7386 合并语义下数组是整体替换：这里顺手把窗口的 minWidth/minHeight
+          # 去掉（桌面配置里是 900×600，为的是笔记本上别挤烂；手机短边只有 360dp，
+          # 万一是按 dp 生效就会出现「窗口比屏幕宽」的横向裁切）。
+          # identifier 单独给：桌面端含连字符，Android 包名不允许。
+          cat > "$RUNNER_TEMP/tauri.android.conf.json" <<JSON
+          {
+            "identifier": "$ANDROID_PKG",
+            "app": { "windows": [{ "title": "FM", "width": 1280, "height": 720 }] }
+          }
+          JSON
           cat "$RUNNER_TEMP/tauri.android.conf.json"
 
       # 有持久化 keystore 就用它（用户可以覆盖安装升级），否则退回 debug 签名
@@ -134,8 +153,9 @@ jobs:
         working-directory: src-tauri
         run: tauri android init --ci --config "$RUNNER_TEMP/tauri.android.conf.json"
 
-      # 三处必须打的补丁：明文流量（本地视频代理走 http://127.0.0.1）、
-      # 电视桌面入口（LEANBACK）、正式签名（模板默认用 debug key）
+      # 必须打的补丁分两类：
+      #   通用 → 明文流量（本地视频代理走 http://127.0.0.1）、正式签名（模板默认用 debug key）
+      #   仅 tv → 电视桌面入口（LEANBACK）+ 不要求触屏，否则盒子商店/安装器会过滤掉
       - name: Patch generated Android project
         run: |
           set -euo pipefail
@@ -149,31 +169,35 @@ jobs:
             printf '\nandroid {\n  defaultConfig {\n    manifestPlaceholders["usesCleartextTraffic"] = "true"\n  }\n}\n' >> "$GRADLE"
           fi
 
-          python3 - "$MANIFEST" <<'PY'
+          FORM="$FORM" python3 - "$MANIFEST" <<'PY'
+          import os
           import sys
 
           path = sys.argv[1]
+          form = os.environ.get("FORM", "tv")
           text = open(path, encoding="utf-8").read()
 
           if "usesCleartextTraffic" not in text:
               text = text.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
 
-          if "android.software.leanback" not in text:
-              text = text.replace(
-                  "<application",
-                  '<uses-feature android:name="android.software.leanback" android:required="false" />\n'
-                  '    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n\n'
-                  "    <application",
-                  1,
-              )
-
-          if "LEANBACK_LAUNCHER" not in text:
-              text = text.replace(
-                  '<category android:name="android.intent.category.LAUNCHER" />',
-                  '<category android:name="android.intent.category.LAUNCHER" />\n'
-                  '                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />',
-                  1,
-              )
+          # 手机版靠触屏操作，不需要也不该声明 LEANBACK；电视版反过来：
+          # 不声明「触屏可选」就会被盒子当成不兼容应用。
+          if form == "tv":
+              if "android.software.leanback" not in text:
+                  text = text.replace(
+                      "<application",
+                      '<uses-feature android:name="android.software.leanback" android:required="false" />\n'
+                      '    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n\n'
+                      "    <application",
+                      1,
+                  )
+              if "LEANBACK_LAUNCHER" not in text:
+                  text = text.replace(
+                      '<category android:name="android.intent.category.LAUNCHER" />',
+                      '<category android:name="android.intent.category.LAUNCHER" />\n'
+                      '                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />',
+                      1,
+                  )
 
           open(path, "w", encoding="utf-8").write(text)
           PY
@@ -211,7 +235,7 @@ jobs:
           KTS
           fi
 
-          echo "===== AndroidManifest.xml ====="
+          echo "===== AndroidManifest.xml ($FORM) ====="
           cat "$MANIFEST"
 
       - name: Build APK
@@ -225,7 +249,7 @@ jobs:
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             {
-              echo "## ❌ Android build failed (exit $status)"
+              echo "## ❌ Android $FORM build failed (exit $status)"
               echo '```'
               tail -n 150 android-build.log
               echo '```'
@@ -245,14 +269,14 @@ jobs:
           echo "===== 构建产物 ====="
           find "$APK_ROOT" -name '*.apk' -type f | tee "$RUNNER_TEMP/apk-list.txt"
 
-          # universal 包同时含 arm64 与 armv7，盒子只需要下载一个
+          # universal 包同时含 arm64 与 armv7，用户只需要下载一个
           APK="$(grep -m1 'universal.*release.*\.apk' "$RUNNER_TEMP/apk-list.txt" \
             || grep -m1 'arm64.*release.*\.apk' "$RUNNER_TEMP/apk-list.txt" \
             || head -1 "$RUNNER_TEMP/apk-list.txt")"
           test -n "$APK" || { echo "::error title=no apk::没有生成 APK"; exit 1; }
           echo "选用：$APK"
 
-          TARGET="$OUT/FM_${VERSION}_android.apk"
+          TARGET="$OUT/FM_${VERSION}_android-${FORM}.apk"
           if [[ "$APK" == *"-unsigned.apk" ]]; then
             if [ -z "${FM_KEYSTORE_PATH:-}" ]; then
               echo "::error title=unsigned apk::产物未签名且没有配置签名 secret，APK 无法安装"
@@ -272,7 +296,7 @@ jobs:
           if [ -n "${FM_KEYSTORE_PATH:-}" ]; then
             "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$TARGET" || true
           fi
-          (cd "$OUT" && sha256sum ./*.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
+          (cd "$OUT" && sha256sum ./*.apk > "SHA256SUMS-android-${FORM}.txt" && cat "SHA256SUMS-android-${FORM}.txt")
           ls -lh "$OUT"
 
       - name: Publish to release
@@ -281,7 +305,13 @@ jobs:
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/apk"
-          NOTES="电视盒子安装包：下载 \`FM_${{ steps.version.outputs.value }}_android.apk\`，用 U 盘或 \`adb install\` 侧载到盒子（需要允许「未知来源」）。Android 7.0 及以上。"
+          V="${{ steps.version.outputs.value }}"
+          NOTES="Android 安装包（两个包同名同包名，装一个即可；Android 7.0 及以上）：
+
+          - \`FM_${V}_android-tv.apk\` —— 电视盒子：带 LEANBACK 桌面入口，不要求触屏，可用遥控器方向键操作。用 U 盘或 \`adb install\` 侧载（需允许「未知来源」）。
+          - \`FM_${V}_android-phone.apk\` —— 手机：普通桌面入口，手机版式（顶部横滑分类导航、播放器在上/选集在下）。
+
+          两者都会按屏幕形态自动选默认界面，也可以在侧栏（手机上是顶部导航右侧）手动切换 TV 模式。"
           if [ "$SIGNING" = "debug" ]; then
             NOTES="$NOTES
 
@@ -289,6 +319,6 @@ jobs:
           fi
           gh release view "$TAG" >/dev/null 2>&1 \
             || gh release create "$TAG" --title "FM $TAG" --notes "$NOTES" \
-            || echo "release 已存在（macOS/Windows 任务已创建），直接上传"
-          gh release upload "$TAG" "$OUT"/*.apk "$OUT"/SHA256SUMS-android.txt --clobber
+            || echo "release 已存在（其它任务已创建），直接上传"
+          gh release upload "$TAG" "$OUT"/*.apk "$OUT"/SHA256SUMS-android-*.txt --clobber
           gh release view "$TAG" --json assets --jq '.assets[].name'

@@ -458,7 +458,7 @@ export function SearchView({
 
   return (
     <div
-      className="flex h-screen w-screen overflow-hidden animate-fade-in"
+      className="app-shell app-shell-row flex h-screen w-screen overflow-hidden animate-fade-in"
       style={{ background: "var(--background)" }}
     >
       <SidebarMenu

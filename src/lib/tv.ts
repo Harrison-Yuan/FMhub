@@ -12,6 +12,21 @@ import { getSetting, setSetting } from "./store";
 const SETTING_KEY = "tv_mode";
 const FOCUS_CLASS = "tv-focused";
 
+/**
+ * 是不是「拿在手里的手机」形态。
+ *
+ * 只靠 UA 判断不行：电视盒子同样是 Android，而手机 WebView 的 UA 里也有 Android。
+ * 手机的稳定特征是触屏 + 短边很小（含横竖屏互换），盒子则是大屏且通常没有触屏。
+ */
+function isHandheld(): boolean {
+  const mobileFlag =
+    (navigator as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile === true;
+  if (mobileFlag) return true;
+  const touch = "ontouchstart" in window || (navigator.maxTouchPoints ?? 0) > 0;
+  if (!touch) return false;
+  return Math.min(window.innerWidth, window.innerHeight) <= 500;
+}
+
 export function prefersTvMode(): boolean {
   try {
     // 调试/网页预览可用 ?tv=1 强制进入 TV 模式
@@ -20,8 +35,9 @@ export function prefersTvMode(): boolean {
     }
     const saved = getSetting(SETTING_KEY, "");
     if (saved !== "") return saved === "1";
-    // 电视盒子天然是 10-foot 场景，遥控器用户未必找得到侧栏开关，默认进 TV 模式
-    return /Android/i.test(navigator.userAgent);
+    // 电视盒子天然是 10-foot 场景，遥控器用户未必找得到侧栏开关，默认进 TV 模式；
+    // 手机不是——把 10-foot UI 套到手机上只剩一列超大控件，反而更难用
+    return /Android/i.test(navigator.userAgent) && !isHandheld();
   } catch {
     return false;
   }

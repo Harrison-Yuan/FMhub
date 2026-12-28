@@ -67,7 +67,7 @@ export function SidebarMenu({
   return (
     <aside className="sidebar-shell flex shrink-0 flex-col overflow-hidden">
       {/* 品牌 */}
-      <div className="flex items-center gap-2.5 px-4 pb-4 pt-5">
+      <div className="sidebar-brand flex items-center gap-2.5 px-4 pb-4 pt-5">
         <img
           src="/app-icon.svg"
           alt="FM"
@@ -81,7 +81,7 @@ export function SidebarMenu({
 
       <nav className="flex-1 overflow-y-auto px-2.5 pb-4">
         <div className="sidebar-label mb-2 px-2.5">导航</div>
-        <div className="flex flex-col gap-0.5">
+        <div className="nav-group flex flex-col gap-0.5">
           <button
             onClick={onSelectHome}
             className={`nav-item ${homeActive ? "active" : ""}`}
@@ -94,7 +94,7 @@ export function SidebarMenu({
         <div className="sidebar-divider my-3.5 mx-2.5" />
 
         <div className="sidebar-label mb-2 px-2.5">分类</div>
-        <div className="flex flex-col gap-0.5">
+        <div className="nav-group flex flex-col gap-0.5">
           {categories
             .filter((cat) => cat.type_pid === 0)
             .map((cat) => {
@@ -115,7 +115,7 @@ export function SidebarMenu({
         <div className="sidebar-divider my-3.5 mx-2.5" />
 
         <div className="sidebar-label mb-2 px-2.5">设置</div>
-        <div className="flex flex-col gap-0.5">
+        <div className="nav-group flex flex-col gap-0.5">
           <button
             onClick={onOpenSources}
             className="nav-item"
@@ -129,7 +129,7 @@ export function SidebarMenu({
         <div className="sidebar-divider my-3.5 mx-2.5" />
 
         <div className="sidebar-label mb-2 px-2.5">短剧</div>
-        <div className="flex flex-col gap-0.5">
+        <div className="nav-group flex flex-col gap-0.5">
           <button
             onClick={onSelectPark}
             className={`nav-item ${parkActive ? "active" : ""}`}
@@ -146,7 +146,7 @@ export function SidebarMenu({
       </nav>
 
       {/* 底部：TV 模式开关 + 代理状态 */}
-      <div className="mt-auto border-t border-[var(--border)] px-3.5 py-3">
+      <div className="sidebar-foot mt-auto border-t border-[var(--border)] px-3.5 py-3">
         {onToggleTv && (
           <button
             onClick={onToggleTv}
@@ -170,7 +170,7 @@ export function SidebarMenu({
           </button>
         )}
         <div
-          className="mt-2.5 flex items-center gap-2 text-[11px]"
+          className="sidebar-status mt-2.5 flex items-center gap-2 text-[11px]"
           style={{ color: "var(--text-tertiary)" }}
         >
           <span

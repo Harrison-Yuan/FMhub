@@ -804,6 +804,177 @@ select option {
   color: rgba(255, 255, 255, 0.5);
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════════
+   手机（窄屏）版式
+
+   同一套代码要同时服务桌面、电视盒子与手机。手机短边只有 360–430px：
+   228px 固定侧栏会吃掉一半屏幕，详情页的「播放器 | 选集抽屉」左右并排也放不下。
+   这里只做版式重排（侧栏转顶部横滑导航、详情上下堆叠、间距收紧），
+   不动任何交互逻辑；TV 模式在手机上默认关闭，见 lib/tv.ts。
+   ═══════════════════════════════════════════════════════════════════════════════ */
+
+@media (max-width: 560px), (max-height: 430px) {
+  /* 地址栏/状态栏会吃掉 100vh，用 dvh 才不会被裁底；不支持 dvh 的内核退回上一行 */
+  .h-screen {
+    height: 100vh;
+    height: 100dvh;
+  }
+  .w-screen {
+    width: 100%;
+  }
+
+  /* ── 侧栏 → 顶部横滑导航条 ── */
+  .app-shell-row {
+    flex-direction: column;
+  }
+  .sidebar-shell {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .sidebar-brand {
+    flex: none;
+    padding: 0;
+    gap: 8px;
+  }
+  .sidebar-brand .brand-text small {
+    display: none;
+  }
+  .sidebar-shell nav {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sidebar-shell nav::-webkit-scrollbar {
+    display: none;
+  }
+  /* 分组标题与分隔线在横条里没有意义 */
+  .sidebar-label,
+  .sidebar-divider {
+    display: none;
+  }
+  .nav-group {
+    flex: none;
+    flex-direction: row;
+    gap: 6px;
+  }
+  .nav-item {
+    flex: none;
+    height: 34px;
+    gap: 6px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: var(--secondary);
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .nav-item:hover {
+    background: var(--secondary);
+  }
+  .nav-item.active {
+    background: var(--primary);
+    color: #fff;
+    box-shadow: none;
+  }
+  .nav-item.active .nav-icon {
+    color: #fff;
+  }
+  .nav-icon {
+    width: 16px;
+    height: 16px;
+  }
+
+  /* 底部两块压进同一条横栏：代理状态文字省略，TV 开关留成小胶囊 */
+  .sidebar-foot {
+    flex: none;
+    display: flex;
+    align-items: center;
+    margin: 0;
+    padding: 0;
+    border-top: none;
+  }
+  .sidebar-status {
+    display: none;
+  }
+  .sidebar-tv-toggle {
+    height: 34px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  /* ── 内容区间距收紧 ── */
+  main .px-8 {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .tv-header {
+    padding-top: 12px;
+    padding-bottom: 6px;
+  }
+  .tv-grid {
+    gap: 12px;
+  }
+  .tv-recent {
+    width: 108px;
+  }
+  .tv-chip {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+  main section h2 {
+    font-size: 17px;
+  }
+  .card-result p.line-clamp-2 {
+    font-size: 13px;
+  }
+
+  /* ── 详情：播放器在上、选集抽屉在下 ── */
+  /* 抽屉宽度由内联 var(--drawer-w) 决定，这里只换值，关闭时仍是 0 */
+  :root,
+  [data-tv="1"] {
+    --drawer-w: 100%;
+  }
+  .app-shell main {
+    flex-direction: column;
+  }
+  .detail-stage {
+    flex: none;
+    height: clamp(150px, 34vh, 260px);
+  }
+  .drawer-toggle {
+    display: none;
+  }
+  .glass-drawer {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding-bottom: env(safe-area-inset-bottom);
+    border-left: none;
+    border-top: 1px solid var(--border);
+    box-shadow: none;
+  }
+  .glass-drawer > div {
+    min-width: 0 !important;
+    padding: 14px !important;
+  }
+
+  /* 下载浮层跟随屏宽 */
+  .downloads-pop {
+    left: 12px;
+    width: calc(100vw - 24px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -118,7 +118,7 @@ export function DownloadsPanel({ visible = true }: { visible?: boolean }) {
     <>
       {open && (
         <div
-          className="fixed bottom-20 left-6 z-[1200] w-[340px] rounded-2xl p-4"
+          className="downloads-pop fixed bottom-20 left-6 z-[1200] w-[340px] rounded-2xl p-4"
           style={cardStyle}
         >
           <div className="flex items-center justify-between">
