@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { FloatingPlayer } from "./components/FloatingPlayer";
 import { hydrateStore } from "./lib/store";
+import { syncHandheldAttribute } from "./lib/tv";
 
 /**
  * 是否运行在悬浮小窗里。
@@ -23,6 +24,9 @@ function isFloatingWindow(): boolean {
   ).__TAURI_INTERNALS__?.metadata?.currentWindow?.label;
   return label === "fm-float";
 }
+
+// 首帧之前先打好手机形态标记，免得先闪一下桌面版式再重排
+syncHandheldAttribute();
 
 // 先从本地库（SQLite）加载设置 / 进度 / 最近观看 / 收藏，再渲染界面；
 // 加载失败时 store 内部自动回退到 localStorage，不会阻塞启动。

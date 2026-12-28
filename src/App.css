@@ -813,7 +813,10 @@ select option {
    不动任何交互逻辑；TV 模式在手机上默认关闭，见 lib/tv.ts。
    ═══════════════════════════════════════════════════════════════════════════════ */
 
-@media (max-width: 560px), (max-height: 430px) {
+/* 手机短边只有 360–480px，横屏后宽度上千但高度塌到 400 上下，
+   所以横屏单独用 coarse pointer + max-height 兜住，不靠 max-width。 */
+@media (max-width: 560px), (max-height: 430px),
+  (pointer: coarse) and (orientation: landscape) and (max-height: 520px) {
   /* 地址栏/状态栏会吃掉 100vh，用 dvh 才不会被裁底；不支持 dvh 的内核退回上一行 */
   .h-screen {
     height: 100vh;
@@ -832,7 +835,8 @@ select option {
     flex-direction: row;
     align-items: center;
     gap: 10px;
-    padding: calc(6px + env(safe-area-inset-top)) 10px 6px;
+    padding: calc(3px + var(--fm-safe-t, 20px)) var(--fm-safe-r, 12px) 3px
+      var(--fm-safe-l, 12px);
     border-right: none;
     border-bottom: 1px solid var(--border);
     overflow-x: auto;
@@ -950,7 +954,8 @@ select option {
   }
   .detail-stage {
     flex: none;
-    height: clamp(150px, 34vh, 260px);
+    /* 按屏宽排 16:9，画面之外不留黑边，省下的竖向空间全部给选集 */
+    height: clamp(150px, calc(100vw * 9 / 16 + 10px), 44vh);
   }
   .drawer-toggle {
     display: none;
@@ -958,7 +963,7 @@ select option {
   .glass-drawer {
     flex: 1 1 auto;
     min-height: 0;
-    padding-bottom: env(safe-area-inset-bottom);
+    padding-bottom: var(--fm-safe-b, 10px);
     border-left: none;
     border-top: 1px solid var(--border);
     box-shadow: none;
@@ -972,6 +977,181 @@ select option {
   .downloads-pop {
     left: 12px;
     width: calc(100vw - 24px);
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════════
+   手机形态：安全区 + 播放器顶栏收起 + 横屏版式
+
+   标记由 lib/tv.ts 的 syncHandheldAttribute() 打在 <html data-handheld="1"> 上，
+   转屏/分屏都会重算，所以这一段不必再去猜屏幕尺寸。
+   env(safe-area-inset-*) 在未开启边缘到边缘的内核里恒为 0——那种情况系统已经自己
+   把内容挡在状态栏与挖孔之外；这里每处再兜一个下限，两类内核都不会贴上去。
+   ═══════════════════════════════════════════════════════════════════════════════ */
+
+/* 下限不是摆设：部分内核 edge-to-edge 已生效但 env() 仍回 0，
+   状态栏高度普遍 24–28dp，取 24px 才不会让按钮钻到摄像头/状态栏底下。 */
+html[data-handheld="1"] {
+  --fm-safe-t: max(env(safe-area-inset-top), 24px);
+  --fm-safe-b: max(env(safe-area-inset-bottom), 14px);
+  --fm-safe-l: max(env(safe-area-inset-left), 14px);
+  --fm-safe-r: max(env(safe-area-inset-right), 14px);
+}
+
+/* ── 播放器顶部：默认只留返回 + 「⋯」，画面顶部不再被一排按钮压住 ── */
+html:not([data-handheld="1"]) .fm-tool-toggle {
+  display: none;
+}
+/* 状态栏/挖孔那条带留给界面，画面从带子下面开始，按钮也就不会钻到摄像头底下 */
+html[data-handheld="1"] .detail-stage {
+  flex: none;
+  height: clamp(170px, calc(100vw * 9 / 16 + var(--fm-safe-t) + 10px), 48vh);
+  padding-top: var(--fm-safe-t);
+}
+html[data-handheld="1"] .detail-back {
+  left: var(--fm-safe-l);
+  top: var(--fm-safe-t);
+  width: 38px;
+  height: 38px;
+  gap: 0;
+  padding: 0;
+  justify-content: center;
+}
+html[data-handheld="1"] .fm-back-label {
+  display: none;
+}
+html[data-handheld="1"] .fm-player-toolbar {
+  /* 竖屏时画面已经从状态栏带子下面起排，工具条贴着画面顶即可与返回键对齐 */
+  top: 0;
+  right: var(--fm-safe-r);
+}
+html[data-handheld="1"] .fm-tool-toggle {
+  min-width: 46px;
+  height: 38px;
+  padding: 0 14px;
+  font-size: 16px;
+}
+html[data-handheld="1"] .fm-player-toolbar:not(.fm-tools-open) > *:not(.fm-tool-toggle) {
+  display: none;
+}
+/* 展开：右上角滚动面板。弹幕设置那类长表单也不会顶出屏幕 */
+html[data-handheld="1"] .fm-player-toolbar.fm-tools-open {
+  flex-direction: column;
+  /* 模板上的 Tailwind flex-wrap 配上 column + max-height 会往右另起一列，
+     面板就会溢出到屏幕外，这里必须显式关掉 */
+  flex-wrap: nowrap;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 6px;
+  width: min(78vw, 292px);
+  max-height: calc(100% - var(--fm-safe-t) - var(--fm-safe-b));
+  padding: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(12, 12, 18, 0.9);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+  scrollbar-width: none;
+}
+html[data-handheld="1"] .fm-player-toolbar.fm-tools-open::-webkit-scrollbar {
+  display: none;
+}
+html[data-handheld="1"] .fm-player-toolbar.fm-tools-open > div {
+  width: 100%;
+}
+html[data-handheld="1"] .fm-player-toolbar.fm-tools-open .fm-player-tool-btn {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  text-align: left;
+}
+/* 面板内改成顺排手风琴：绝对定位的小浮层在小屏上会溢出到画面外 */
+html[data-handheld="1"] .fm-player-toolbar.fm-tools-open .fm-player-popover {
+  position: static;
+  width: 100%;
+  height: auto;
+  margin-top: 6px;
+  padding: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: none;
+}
+
+/* 浮层一律躲开挖孔与手势条 */
+html[data-handheld="1"] .fm-upnext,
+html[data-handheld="1"] .downloads-pop {
+  left: var(--fm-safe-l);
+  right: var(--fm-safe-r);
+  width: auto;
+}
+html[data-handheld="1"] .fm-upnext {
+  bottom: calc(var(--fm-safe-b) + 72px);
+}
+html[data-handheld="1"] .downloads-pop {
+  bottom: calc(var(--fm-safe-b) + 64px);
+}
+
+/* ── 横屏：播放器吃满整屏，选集变右侧浮层，顶部导航压成薄带 ── */
+@media (orientation: landscape) {
+  html[data-handheld="1"] {
+    --drawer-w: min(56vw, 296px);
+  }
+  html[data-handheld="1"] .detail-main {
+    flex-direction: row;
+  }
+  html[data-handheld="1"] .detail-stage {
+    flex: 1 1 auto;
+    height: 100%;
+    /* 横屏挖孔在左右：这里用裸 env()——内核没上报 insets 时说明系统已经避让，
+       再兜一个下限就白白切掉一条画面 */
+    padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  /* 横屏画面贴到视口顶，工具条要自己让开状态栏 */
+  html[data-handheld="1"] .fm-player-toolbar {
+    top: var(--fm-safe-t);
+  }
+  /* 下一集倒计时留在画面左侧，别被右侧浮层压住 */
+  html[data-handheld="1"] .fm-upnext {
+    right: auto;
+    width: min(320px, 62vw);
+  }
+  html[data-handheld="1"] .glass-drawer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 35;
+    flex: none;
+    padding-right: env(safe-area-inset-right);
+    border-top: none;
+    border-left: 1px solid var(--border);
+    background: rgba(10, 10, 16, 0.94);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: -18px 0 44px rgba(0, 0, 0, 0.42);
+  }
+  html[data-handheld="1"] .drawer-toggle {
+    display: flex;
+    margin-right: env(safe-area-inset-right);
+  }
+  /* 播放器自带底栏让开全面屏手势条 */
+  html[data-handheld="1"] .fm-player .art-controls {
+    bottom: calc(8px + env(safe-area-inset-bottom));
+  }
+  html[data-handheld="1"] .sidebar-shell {
+    gap: 8px;
+    padding: calc(2px + env(safe-area-inset-top)) var(--fm-safe-r) 2px var(--fm-safe-l);
+  }
+  /* 横屏竖向只剩 400px 左右，品牌字标先让位给内容 */
+  html[data-handheld="1"] .sidebar-brand .brand-text {
+    display: none;
+  }
+  html[data-handheld="1"] .nav-item,
+  html[data-handheld="1"] .sidebar-tv-toggle {
+    height: 30px;
+    font-size: 12px;
   }
 }
 

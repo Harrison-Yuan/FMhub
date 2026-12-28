@@ -27,6 +27,7 @@ import {
 import {
   prefersTvMode,
   setTvModePreference,
+  syncHandheldAttribute,
   syncTvAttribute,
   useTvModeNavigation,
 } from "./lib/tv";
@@ -79,6 +80,18 @@ function AppInner() {
   useEffect(() => {
     syncTvAttribute(tvMode);
   }, [tvMode]);
+  // ── 手机形态标记：横竖屏版式、播放器顶栏收起都挂在 data-handheld 上 ──
+  useEffect(() => {
+    // 转屏与分屏都会改变短边尺寸，只测一次会在旋转后失效
+    const sync = () => syncHandheldAttribute();
+    sync();
+    window.addEventListener("resize", sync);
+    window.addEventListener("orientationchange", sync);
+    return () => {
+      window.removeEventListener("resize", sync);
+      window.removeEventListener("orientationchange", sync);
+    };
+  }, []);
   const toggleTvMode = useCallback(() => {
     setTvMode((prev) => {
       const next = !prev;

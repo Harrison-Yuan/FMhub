@@ -27,6 +27,30 @@ function isHandheld(): boolean {
   return Math.min(window.innerWidth, window.innerHeight) <= 500;
 }
 
+/**
+ * 把「手机形态」写到 `<html data-handheld="1">` 上，供手机版式（含横屏）取用。
+ *
+ * 单靠媒体查询不够：手机横屏时短边仍是几百 px，但桌面窗口也能被拖到同样尺寸，
+ * 用 max-height 划界会顺手改掉桌面版式。短边 + 触屏才是手机的稳定特征，
+ * 方向交给 `@media (orientation)` 区分，横竖屏共用同一个标记。
+ */
+export function syncHandheldAttribute(): boolean {
+  const root = document.documentElement;
+  const on = isHandheld();
+  if (on) root.dataset.handheld = "1";
+  else delete root.dataset.handheld;
+  return on;
+}
+
+/** 手机横屏：播放器优先铺满，选集抽屉默认改成右侧浮层而不是上下堆叠 */
+export function isHandheldLandscape(): boolean {
+  try {
+    return isHandheld() && window.matchMedia("(orientation: landscape)").matches;
+  } catch {
+    return false;
+  }
+}
+
 export function prefersTvMode(): boolean {
   try {
     // 调试/网页预览可用 ?tv=1 强制进入 TV 模式

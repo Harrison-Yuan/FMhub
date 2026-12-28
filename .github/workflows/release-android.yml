@@ -97,6 +97,25 @@ jobs:
           echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
+          # rquickjs-sys 没有 android 的预生成绑定，只能现场跑 bindgen。
+          # 它开了 detect_include_paths(true)，会把宿主的 /usr/include 一起塞给 clang，
+          # 于是交叉编译时去找 glibc 的 bits/libc-header-start.h，必然 fatal error。
+          # 正解是把 clang 指到 NDK sysroot；两个 ABI 的 triple 不同，只能按 target 分别给
+          # （bindgen 读 BINDGEN_EXTRA_CLANG_ARGS_<TARGET>，取不到才退回不带后缀的那个）。
+          case "$(uname -m)" in
+            aarch64|arm64) PREBUILT="linux-aarch64" ;;
+            *)             PREBUILT="linux-x86_64" ;;
+          esac
+          SYSROOT="$SDK/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/$PREBUILT/sysroot"
+          test -d "$SYSROOT" || {
+            echo "::error title=no ndk sysroot::找不到 NDK sysroot：$SYSROOT"
+            ls "$SDK/ndk/$NDK_VERSION/toolchains/llvm/prebuilt" 2>/dev/null
+            exit 1
+          }
+          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android=--target=aarch64-linux-android24 --sysroot=$SYSROOT" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi=--target=armv7a-linux-androideabi24 --sysroot=$SYSROOT" >> "$GITHUB_ENV"
+          echo "SYSROOT=$SYSROOT"
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:

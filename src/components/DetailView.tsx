@@ -47,6 +47,7 @@ import {
   setSetting,
 } from "../lib/store";
 import { ProxiedImg } from "./ProxiedImg";
+import { isHandheldLandscape } from "../lib/tv";
 import { toast } from "./Toast";
 import { diag, isTauri, safeUrl } from "../lib/diag";
 
@@ -116,7 +117,13 @@ export function DetailView({
   const [showAll, setShowAll] = useState(showAllEpisodes);
   const [playingLabel, setPlayingLabel] = useState<string>("");
   const [playKey, setPlayKey] = useState(0);
-  const [drawerOpen, setDrawerOpen] = useState(true);
+  /**
+   * 手机横屏时抽屉是盖在画面上的浮层，默认收起让视频先铺满；
+   * 其余形态（桌面、电视、手机竖屏）保持展开，选集仍然是主操作区。
+   */
+  const [drawerOpen, setDrawerOpen] = useState(() => !isHandheldLandscape());
+  /** 播放器顶部那排按钮：手机上默认收成一颗「⋯」，不然会把画面顶部压掉一条 */
+  const [toolsOpen, setToolsOpen] = useState(false);
   /** 预取窗口复查间隔：水位与剩余集数都会随播放变化 */
   const PREFETCH_TICK_MS = 15_000;
   // 竞速得到的线路顺序（下标即分组序号），失败换线时优先按它选
@@ -768,11 +775,11 @@ export function DetailView({
       style={{ background: "var(--background)" }}
     >
       {/* ── Main content: left-right layout ── */}
-      <main className="relative flex flex-1 overflow-hidden">
+      <main className="detail-main relative flex flex-1 overflow-hidden">
         {/* ── 返回按钮 ── */}
         <button
           onClick={onBack}
-          className="absolute left-4 top-4 z-40 flex items-center gap-1.5 rounded-full px-3 py-2 text-[12.5px] font-medium transition-all duration-200 hover:bg-black/50 active:scale-[0.96]"
+          className="detail-back absolute left-4 top-4 z-40 flex items-center gap-1.5 rounded-full px-3 py-2 text-[12.5px] font-medium transition-all duration-200 hover:bg-black/50 active:scale-[0.96]"
           style={{
             background: "rgba(0,0,0,0.35)",
             backdropFilter: "blur(12px)",
@@ -794,7 +801,7 @@ export function DetailView({
               d="M15 19l-7-7 7-7"
             />
           </svg>
-          返回
+          <span className="fm-back-label">返回</span>
         </button>
 
         {/* ── Left: Player area (flex-1 填充剩余空间) ── */}
@@ -864,8 +871,23 @@ export function DetailView({
                   </button>
                 </div>
               )}
-              {/* 播放器呈现工具条：清晰度 / 画面模式 / 锐化 / 跳过 / 弹幕 / 防休眠 / 关灯 */}
-              <div className="fm-player-toolbar absolute right-4 top-4 z-40 flex flex-wrap items-center justify-end gap-1.5">
+              {/* 播放器呈现工具条：清晰度 / 画面模式 / 锐化 / 跳过 / 弹幕 / 防休眠 / 关灯
+                  手机形态默认只留一颗「⋯」，展开后是右上角滚动面板（见 App.css 的 data-handheld 段） */}
+              <div
+                className={`fm-player-toolbar absolute right-4 top-4 z-40 flex flex-wrap items-center justify-end gap-1.5${
+                  toolsOpen ? " fm-tools-open" : ""
+                }`}
+              >
+                <button
+                  type="button"
+                  className="fm-player-tool-btn fm-tool-toggle"
+                  aria-expanded={toolsOpen}
+                  aria-label={toolsOpen ? "收起播放设置" : "展开播放设置"}
+                  onClick={() => setToolsOpen((v) => !v)}
+                  title="播放设置：清晰度 / 画面 / 增强 / 跳过 / 弹幕 / 下载"
+                >
+                  {toolsOpen ? "收起" : "⋯"}
+                </button>
                 <button
                   type="button"
                   className="fm-player-tool-btn"
@@ -1130,7 +1152,7 @@ export function DetailView({
               {/* 下一集倒计时浮层：播完先给 5 秒反悔时间，再自动连播 */}
               {upNext && (
                 <div
-                  className="absolute bottom-24 right-6 z-30 w-[264px] rounded-2xl p-4"
+                  className="fm-upnext absolute bottom-24 right-6 z-30 w-[264px] rounded-2xl p-4"
                   style={{
                     background: "rgba(18,18,26,0.88)",
                     backdropFilter: "blur(16px)",
