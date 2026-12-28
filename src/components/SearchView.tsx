@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Category } from "../types";
+import type { Category, VideoItem } from "../types";
 import { CORE_CATEGORIES } from "../types";
 import { fetchCategories, fetchSubcategories, searchCategory, searchVideo, nextSearchId, parkProxyAvailable, parkListSources, type ParkSourceInfo } from "../lib/api";
 import {
@@ -32,6 +32,11 @@ import {
   SkeletonGrid,
   mergeGroups,
 } from "./BrowseParts";
+
+/** 「全部」视图一次并发多少个二级分类：再高会让源站与本地代理互相挤兑成 0 结果 */
+const AGG_CONCURRENCY = 4;
+/** 分类首屏缓存时长（毫秒） */
+const CAT_CACHE_MS = 5 * 60 * 1000;
 
 interface Props {
   query: string;
@@ -105,6 +110,8 @@ export function SearchView({
   const [catHasMore, setCatHasMore] = useState(true);
   /** 「全部」聚合视图里每个子分类已翻到第几页 */
   const aggPagesRef = useRef<Record<string, number>>({});
+  /** 分类首屏短期缓存：切走再回来不该重新变成 0 资源，也不该重新挤兑一次源 */
+  const catCacheRef = useRef<Record<string, { at: number; items: VideoItem[]; hasMore: boolean }>>({});
 
   // ── 短剧频道（插件源）：全部源始终列出，代理状态只用于底部提示与预热时机 ──
   const [parkProxyOk, setParkProxyOk] = useState(false);
@@ -241,20 +248,79 @@ export function SearchView({
 
   // ── 点击分类：按分类名查询（后端翻译成每个源自己的 type_id） ──
   // 多数采集源的一级分类本身不挂片子，只挂在叶子分类下，
-  // 所以「全部」= 并发聚合各二级分类，并支持继续往下翻页。
-  const loadAggregate = async (names: string[], reset: boolean) => {
+  // 所以「全部」= 分批并发各二级分类，并支持继续往下翻页。
+  const loadAggregate = async (
+    names: string[],
+    reset: boolean,
+    onBatch?: (items: VideoItem[]) => void,
+    isStale?: () => boolean,
+  ): Promise<{ items: VideoItem[]; hasMore: boolean }> => {
     if (reset) aggPagesRef.current = {};
     // 同一批并发请求共享一个搜索会话，避免后发请求把先发请求取消掉
     const batchId = nextSearchId();
-    const requests = names.slice(0, 10).map((name) => {
+    const queue = names.slice(0, 10).map((name) => {
       const page = reset ? 1 : (aggPagesRef.current[name] ?? 1) + 1;
       aggPagesRef.current[name] = page;
-      return searchCategory(name, page, true, batchId).catch(() => null);
+      return { name, page };
     });
-    const settled = await Promise.all(requests);
-    const items = settled.flatMap((r) => r?.items ?? []);
-    const hasMore = settled.some((r) => (r?.items.length ?? 0) >= 20);
-    return { items, hasMore };
+    const all: VideoItem[] = [];
+    let hasMore = false;
+    // 一次性把 10 个子分类全发出去 = 10 × 8 源并发，源站和本地代理一起被打爆，
+    // 谁都挤不进后端的等待窗口，页面就整片 0 资源；限流 + 到一批画一批
+    const worker = async () => {
+      for (let task = queue.shift(); task && !isStale?.(); task = queue.shift()) {
+        const r = await searchCategory(task.name, task.page, true, batchId).catch(() => null);
+        const items = r?.items ?? [];
+        if (items.length === 0) continue;
+        all.push(...items);
+        if (items.length >= 20) hasMore = true;
+        onBatch?.(items);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(AGG_CONCURRENCY, queue.length) }, () => worker()));
+    return { items: all, hasMore };
+  };
+
+  /**
+   * 分类首屏。
+   *
+   * 先吃短期缓存：切换页面再回来时后端可能正处在源冷却窗口里，重新拉一遍
+   * 只会把「上一秒还有内容」的页面刷成 0 资源。
+   */
+  const loadFirstPage = async (
+    catName: string,
+    subName: string | null,
+    subs: string[],
+    isStale: () => boolean,
+    paint: (items: VideoItem[]) => void,
+  ): Promise<{ items: VideoItem[]; hasMore: boolean } | null> => {
+    const key = `${catName}/${subName ?? "全部"}`;
+    const hit = catCacheRef.current[key];
+    if (hit && Date.now() - hit.at < CAT_CACHE_MS) return hit;
+    const collected: VideoItem[] = [];
+    let hasMore = false;
+    if (subName) {
+      const r = await searchCategory(subName, 1, true);
+      if (isStale()) return null;
+      hasMore = r.items.length >= 20;
+      collected.push(...r.items);
+    } else if (subs.length > 0) {
+      const r = await loadAggregate(subs, true, undefined, isStale);
+      if (isStale()) return null;
+      hasMore = r.hasMore;
+      collected.push(...r.items);
+    } else {
+      const r = await searchCategory(catName, 1, true);
+      if (isStale()) return null;
+      hasMore = r.items.length >= 20;
+      collected.push(...r.items);
+    }
+    paint(collected);
+    // 只缓存有内容的结果，空结果留着让用户能立刻重试
+    if (collected.length > 0) {
+      catCacheRef.current[key] = { at: Date.now(), items: collected, hasMore };
+    }
+    return { items: collected, hasMore };
   };
 
   const handleCatClick = async (cat: Category) => {
@@ -282,20 +348,16 @@ export function SearchView({
     setSubcats(subs);
 
     try {
-      if (subs.length > 0) {
-        const { items, hasMore } = await loadAggregate(
-          subs.map((s) => s.type_name),
-          true,
-        );
-        if (catReqId.current !== reqId) return;
-        setCatGroups(groupByTitle(items));
-        setCatHasMore(hasMore);
-      } else {
-        const r = await searchCategory(cat.type_name, 1, true);
-        if (catReqId.current !== reqId) return;
-        setCatGroups(groupByTitle(r.items));
-        setCatHasMore(r.items.length >= 20);
-      }
+      const r = await loadFirstPage(
+        cat.type_name,
+        null,
+        subs.map((s) => s.type_name),
+        () => catReqId.current !== reqId,
+        (items) => setCatGroups(groupByTitle(items)),
+      );
+      if (!r) return;
+      setCatGroups(groupByTitle(r.items));
+      setCatHasMore(r.hasMore);
     } catch {
       if (catReqId.current === reqId) {
         setCatGroups([]);
@@ -309,27 +371,25 @@ export function SearchView({
   const handleSubClick = async (subName: string | null) => {
     if (!activeCat) return;
     const reqId = ++catReqId.current;
+    const catName = activeCat.type_name;
+    const names = subcats.map((s) => s.type_name);
     setActiveSub(subName);
     setCatGroups([]);
     setCatLoading(true);
     setCatPage(1);
     setCatHasMore(true);
+    aggPagesRef.current = {};
     try {
-      if (subName === null && subcats.length > 0) {
-        const { items, hasMore } = await loadAggregate(
-          subcats.map((s) => s.type_name),
-          true,
-        );
-        if (catReqId.current !== reqId) return;
-        setCatGroups(groupByTitle(items));
-        setCatHasMore(hasMore);
-      } else {
-        const name = subName ?? activeCat.type_name;
-        const r = await searchCategory(name, 1, true);
-        if (catReqId.current !== reqId) return;
-        setCatGroups(groupByTitle(r.items));
-        setCatHasMore(r.items.length >= 20);
-      }
+      const r = await loadFirstPage(
+        catName,
+        subName,
+        names,
+        () => catReqId.current !== reqId,
+        (items) => setCatGroups(groupByTitle(items)),
+      );
+      if (!r) return;
+      setCatGroups(groupByTitle(r.items));
+      setCatHasMore(r.hasMore);
     } catch {
       if (catReqId.current === reqId) {
         setCatGroups([]);
@@ -363,11 +423,10 @@ export function SearchView({
     const names = subcats.map((s) => s.type_name);
     // 「全部」视图：每个子分类各往下翻一页，再合并
     if (!activeSub && names.length > 0) {
-      loadAggregate(names, false)
-        .then(({ items, hasMore }) => {
-          setCatGroups((prev) => mergeGroups(prev, groupByTitle(items)));
-          setCatHasMore(hasMore);
-        })
+      loadAggregate(names, false, (batch) =>
+        setCatGroups((prev) => mergeGroups(prev, groupByTitle(batch))),
+      )
+        .then(({ hasMore }) => setCatHasMore(hasMore))
         .catch(() => setCatHasMore(false))
         .finally(() => setCatLoading(false));
       return;

@@ -259,9 +259,13 @@ where
     f(&mut guard)
 }
 
-/// 判断源是否还可查询：判定为 Down 的源跳过，其余（含没样本的 Unknown）都试
-pub fn is_source_healthy(url: &str) -> bool {
-    with_health(|state| state.tracker.verdict(url, fm_media::mono_now()) != Verdict::Down)
+/// 该源是否仍在失败冷却期内（15s 起指数翻倍，上限 60s）。
+///
+/// 搜索候选只排除「正在冷却」的源。连续失败但冷却已结束的源靠
+/// [`source_health_score`] 排到最后即可：若按四级判定直接筛掉，一次网络抖动
+/// 会让它缺席整个 stale 窗口（5 分钟），分类浏览就是一片 0 资源。
+pub fn is_source_cooling(url: &str) -> bool {
+    with_health(|state| state.tracker.cooling(url, fm_media::mono_now()))
 }
 
 /// 该源此前已验证必须经系统代理

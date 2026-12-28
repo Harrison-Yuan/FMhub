@@ -8,7 +8,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use crate::categories;
-use crate::client::{is_source_healthy, source_health_score};
+use crate::client::{is_source_cooling, source_health_score};
 use crate::mapping;
 use crate::models::{
     AppleCmsResponse, RssResponse, SearchResult, SourceDef, SourceInfo, VideoItem,
@@ -23,8 +23,17 @@ use std::time::Instant;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-/// 同时在飞的源请求上限
-const MAX_CONCURRENT_FETCHES: usize = 8;
+/// 同时在飞的源请求上限（全局共用一把闸）
+const MAX_CONCURRENT_FETCHES: usize = 16;
+
+/// 在飞请求闸门（所有搜索会话共用）
+///
+/// 分类浏览的「全部」会一次并发多个子分类查询，每个查询又要打 8 个源。
+/// 闸门若按调用各建一把，10 × 8 = 80 个请求互相挤兑，谁都挤不进等待窗口，
+/// 页面就整片 0 资源；共用一把才能真正做到「同一时刻最多 N 个上游请求」，
+/// 也让一次点击不会把本地代理和源站同时打爆。
+static FETCH_GATE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)));
 
 /// 搜索结果增量更新事件 payload
 #[derive(serde::Serialize, Clone)]
@@ -127,13 +136,15 @@ pub async fn search_video(
     );
 
     let all_sources = crate::sources::collect_sources().await;
+    // 只跳过「正在冷却」的源；分数低的源排到最后由 truncate 处理，
+    // 否则一次抖动就能把候选集筛空，接下来几分钟全是 0 资源
     let mut sources: Vec<&SourceDef> = all_sources
         .iter()
-        .filter(|s| is_source_healthy(&s.url))
+        .filter(|s| !is_source_cooling(&s.url))
         .collect();
 
     eprintln!(
-        "[search] sources: {} total, {} healthy",
+        "[search] sources: {} total, {} 未在冷却",
         all_sources.len(),
         sources.len()
     );
@@ -211,7 +222,7 @@ pub async fn search_video(
 
     // ── Channel: 所有源查询结果汇集于此 ──
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<VideoItem>)>();
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
+    let semaphore = Arc::clone(&FETCH_GATE);
 
     for (name, api_base, search_url) in &search_urls {
         let tx = tx.clone();
@@ -262,7 +273,12 @@ pub async fn search_video(
     // ── Phase 1: 收集首批结果 ──
     let mut items = Vec::new();
     let mut source_count = 0u32;
-    let deadline_secs = if collect_all { 4 } else { 8 };
+    // 等待窗口必须盖过最慢的可用源：被运营商劫持的采集站要绕系统代理，单源实测 4–6s。
+    // 关键词搜索有 search-update 增量事件补齐，首批可以早退；
+    // 分类浏览由调用方 await 直接取结果（该视图不消费增量事件），
+    // 窗口比源延迟短就会整页返回 0 条，看起来像「所有源都失效了」。
+    // 收全所有源即提前结束，网络健康时仍然是 1–2s 出结果。
+    let deadline_secs = if collect_all { 8 } else { 6 };
     let initial_deadline = tokio::time::sleep(std::time::Duration::from_secs(deadline_secs));
     tokio::pin!(initial_deadline);
 
