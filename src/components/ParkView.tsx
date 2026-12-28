@@ -68,8 +68,14 @@ export function ParkView({
   const reqRef = useRef(0);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
+  // 默认落在第一个「引擎加载成功」的源上；全部源都列出后，
+  // 第一个可能恰好是加载失败的那个，直接取 sources[0] 会看起来像频道坏了
   const source = useMemo(
-    () => sources.find((s) => s.key === sourceKey) ?? sources[0] ?? null,
+    () =>
+      sources.find((s) => s.key === sourceKey) ??
+      sources.find((s) => s.ready) ??
+      sources[0] ??
+      null,
     [sources, sourceKey],
   );
   const activeFeed = source ? (feedSel[source.key] ?? defaultFeedOf(source)) : "";
@@ -186,8 +192,17 @@ export function ParkView({
               key={s.key}
               active={s.key === source?.key}
               onClick={() => setSourceKey(s.key)}
+              title={
+                s.ready
+                  ? s.vpn_hint
+                    ? `${s.description || s.name}（通常需要代理，未检测到代理；会自动先试直连）`
+                    : s.description || s.name
+                  : `${s.name}：插件加载失败${s.error ? `（${s.error}）` : ""}`
+              }
             >
               {s.name}
+              {s.vpn_hint ? " ·需代理" : ""}
+              {!s.ready ? " ·不可用" : ""}
             </Chip>
           ))}
         </div>
@@ -258,7 +273,7 @@ export function ParkView({
       ) : failed || sources.length === 0 ? (
         <EmptyState
           title="暂时没有可用的短剧源"
-          hint="请检查网络后重试；AI 短剧源需开启代理/VPN，红果短剧可直接连接"
+          hint="请检查网络后重试。黄豆 / 91 / 肉视频通常需要开启代理，黄果与红果可直连；系统会自动先试直连、不通再走代理。"
           action={{ label: "重试", onClick: onRetry }}
         />
       ) : groups.length > 0 ? (

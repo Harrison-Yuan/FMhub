@@ -106,7 +106,7 @@ export function SearchView({
   /** 「全部」聚合视图里每个子分类已翻到第几页 */
   const aggPagesRef = useRef<Record<string, number>>({});
 
-  // ── 短剧频道（插件源）：红果官网可直连，AI 短剧源按代理状态出现 ──
+  // ── 短剧频道（插件源）：全部源始终列出，代理状态只用于底部提示与预热时机 ──
   const [parkProxyOk, setParkProxyOk] = useState(false);
   const [parkActive, setParkActive] = useState(false);
   const [parkSources, setParkSources] = useState<ParkSourceInfo[]>([]);
@@ -135,15 +135,15 @@ export function SearchView({
     refreshCategories();
   }, []);
 
-  // ── 短剧源探测：红果官网无需代理；窗口聚焦时复查（代理开关实时生效）──
+  // ── 短剧源探测：窗口聚焦时复查（代理开关实时生效，只影响状态徽标）──
   useEffect(() => {
     let alive = true;
     const refresh = async () => {
       const ok = await parkProxyAvailable();
       if (!alive) return;
       setParkProxyOk(ok);
-      // 后台预热各源引擎（首次调用需初始化 QuickJS），并拿到当前可用源列表：
-      // 未开代理时后端只返回红果这类可直连的源。
+      // 后台预热各源引擎（首次调用需初始化 QuickJS）并拿到源列表：
+      // 列表不再按代理状态裁剪，开没开代理都能看到全部源
       parkListSources()
         .then((list) => {
           if (!alive) return;
@@ -212,7 +212,7 @@ export function SearchView({
     loadHome();
   };
 
-  // ── 短剧频道：进入插件源页（红果直连；AI 短剧源需代理，由后端按代理状态筛选）──
+  // ── 短剧频道：全部源始终列出；通道由后端按「直连优先、不通再代理」自动选 ──
   const loadParkSources = async () => {
     setParkLoading(true);
     setParkFailed(false);

@@ -135,8 +135,8 @@ export function SidebarMenu({
             className={`nav-item ${parkActive ? "active" : ""}`}
             title={
               parkEnabled
-                ? "红果短剧 / AI 短剧插件源"
-                : "正在加载短剧源（红果官网可直接访问）"
+                ? "AI 短剧插件源（黄豆 / 91 / 黄果 / 肉视频）+ 红果官网"
+                : "正在加载短剧源"
             }
           >
             <NavIcon d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H4a1 1 0 01-1-1V6a1 1 0 011-1zm5 15h6m-3-4v4" />
@@ -180,7 +180,7 @@ export function SidebarMenu({
               boxShadow: proxyOnline ? "0 0 0 4px rgba(79,209,165,0.16)" : "none",
             }}
           />
-          {proxyOnline ? "代理已连接" : "未检测到代理 · 红果直连"}
+          {proxyOnline ? "代理已连接（直连站自动绕过）" : "未检测到代理"}
         </div>
       </div>
     </aside>

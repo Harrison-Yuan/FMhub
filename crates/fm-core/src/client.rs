@@ -35,9 +35,13 @@ pub fn sync_tls_setting_from_storage() {
 }
 
 fn direct_builder(permissive: bool) -> reqwest::ClientBuilder {
+    direct_builder_with_timeout(permissive, 15)
+}
+
+fn direct_builder_with_timeout(permissive: bool, timeout_secs: u64) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(8))
         .http1_only()
         .pool_max_idle_per_host(8)
@@ -101,6 +105,22 @@ pub static PARK_CLIENT_INSECURE: LazyLock<reqwest::Client> = LazyLock::new(|| {
     proxy_aware_builder(true, 20)
         .build()
         .expect("park permissive Client init failed")
+});
+
+/// 插件源的**直连**（no_proxy）客户端。
+///
+/// 有了它，用户开代理时红果这类国内站才不会被迫绕到海外出口 —— 绕过去往往
+/// 更慢、更易被风控，甚至直接打不开，表现为「开了代理反而看不到直连资源」。
+/// ParkHost 按「直连 → 代理」依次尝试并记住有效通道。
+pub static PARK_DIRECT_STRICT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    direct_builder_with_timeout(false, 20)
+        .build()
+        .expect("park direct Client init failed")
+});
+pub static PARK_DIRECT_INSECURE: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    direct_builder_with_timeout(true, 20)
+        .build()
+        .expect("park direct permissive Client init failed")
 });
 
 /// 采集源代理客户端（严格 + 宽松）：仅在检测到系统代理时创建。

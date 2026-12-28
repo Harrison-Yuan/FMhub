@@ -80,14 +80,18 @@ export function Chip({
   active,
   onClick,
   children,
+  title,
 }: {
   active: boolean;
   onClick: () => void;
   children: React.ReactNode;
+  /** 悬浮说明（如某个短剧源是否需要代理、插件是否加载成功） */
+  title?: string;
 }) {
   return (
     <button
       onClick={onClick}
+      title={title}
       className="tv-chip rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-all duration-200 active:scale-[0.97]"
       style={{
         background: active ? "var(--primary)" : "var(--secondary)",

@@ -37,18 +37,22 @@ struct PluginDef {
     key: &'static str,
     name: &'static str,
     script: &'static str,
-    /// 站点必须经代理/VPN 才能访问（未检测到代理时不展示）；
-    /// 红果官网等可直连的源设为 false，无代理也能进入「短剧」频道。
-    requires_proxy: bool,
+    /// 该站**通常**需要代理/VPN，只作为「先试哪条通道」的提示。
+    ///
+    /// 不再用来隐藏源：实际能不能直连是网络事实，由 ParkHost 逐次试探并记住。
+    /// 以前这里是硬过滤，代理检测一误判（只认环境变量 / TUN / macOS 系统代理），
+    /// 整个短剧频道就只剩一个源，看起来像资源被删了。
+    prefers_proxy: bool,
 }
 
-/// 已接入的短剧源：4 个 AI 短剧站（来自 Hentai-Park / assets/sources）+ 红果官网公开源。
+/// 已接入的短剧源：4 个 AI 短剧站（来自 Hentai-Park / assets/sources）为主，
+/// 红果官网公开源排最后 —— 它只公开每部剧前几集，不是完整资源。
 const PLUGINS: &[PluginDef] = &[
-    PluginDef { key: "hongguo", name: "红果短剧", script: include_str!("../../park-sources/hongguo.js"), requires_proxy: false },
-    PluginDef { key: "huangdou", name: "黄豆短剧", script: include_str!("../../park-sources/huangdou.js"), requires_proxy: true },
-    PluginDef { key: "drama91", name: "91短剧", script: include_str!("../../park-sources/drama91.js"), requires_proxy: true },
-    PluginDef { key: "huangguo", name: "黄果短剧", script: include_str!("../../park-sources/huangguo.js"), requires_proxy: true },
-    PluginDef { key: "rouvideo-drama", name: "肉视频短剧", script: include_str!("../../park-sources/rouvideo-drama.js"), requires_proxy: true },
+    PluginDef { key: "huangdou", name: "黄豆短剧", script: include_str!("../../park-sources/huangdou.js"), prefers_proxy: true },
+    PluginDef { key: "drama91", name: "91短剧", script: include_str!("../../park-sources/drama91.js"), prefers_proxy: true },
+    PluginDef { key: "huangguo", name: "黄果短剧", script: include_str!("../../park-sources/huangguo.js"), prefers_proxy: false },
+    PluginDef { key: "rouvideo-drama", name: "肉视频短剧", script: include_str!("../../park-sources/rouvideo-drama.js"), prefers_proxy: true },
+    PluginDef { key: "hongguo", name: "红果短剧", script: include_str!("../../park-sources/hongguo.js"), prefers_proxy: false },
 ];
 
 fn find_plugin(key: &str) -> Option<&'static PluginDef> {
@@ -337,40 +341,33 @@ pub struct ParkSourceInfo {
     pub default_feed: String,
 }
 
-/// 是否检测到代理。前端据此展示代理状态，并决定是否包含需代理的 AI 短剧源。
+/// 是否检测到代理。仅用于前端展示代理状态；**不再决定哪些源可用** ——
+/// 通道由 ParkHost 按「直连优先、不通再代理」自动选，用户开不开代理都能看到资源。
 #[tauri::command]
 pub fn park_proxy_available() -> bool {
     fm_core::net::proxy_is_enabled()
 }
 
-/// 列出当前可用的短剧源，并并行预热各自引擎。
-/// 未检测到代理时只保留可直连的源（如红果官网），需代理的 AI 短剧源不返回。
+/// 列出全部短剧源并并行预热各自引擎（不再按代理状态隐藏任何源）。
 #[tauri::command]
 pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
     let proxy_on = fm_core::net::proxy_is_enabled();
-    let plugins: Vec<&'static PluginDef> = PLUGINS
+    let tasks: Vec<_> = PLUGINS
         .iter()
-        .filter(|p| proxy_on || !p.requires_proxy)
-        .collect();
-    if plugins.is_empty() {
-        return Vec::new();
-    }
-    let tasks: Vec<_> = plugins
-        .into_iter()
         .map(|p| {
             let key = p.key.to_string();
             let label = p.name;
-            let requires_proxy = p.requires_proxy;
+            let prefers_proxy = p.prefers_proxy;
             tokio::task::spawn_blocking(move || {
                 let result = engine_for(&key);
-                (key, label, requires_proxy, result)
+                (key, label, prefers_proxy, result)
             })
         })
         .collect();
 
     let mut out = Vec::new();
     for task in tasks {
-        let Ok((key, label, requires_proxy, result)) = task.await else {
+        let Ok((key, label, prefers_proxy, result)) = task.await else {
             continue;
         };
         match result {
@@ -395,7 +392,9 @@ pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
                     name: manifest["name"].as_str().unwrap_or(label).to_string(),
                     homepage: manifest["homepage"].as_str().unwrap_or("").to_string(),
                     description: manifest["description"].as_str().unwrap_or("").to_string(),
-                    vpn_hint: requires_proxy || manifest["network"]["vpnHint"].as_bool().unwrap_or(false),
+                    // 只在「该站通常需要代理，而当前没检测到代理」时提示；
+                    // 请求仍会自动试直连，所以这不是禁用条件
+                    vpn_hint: prefers_proxy && !proxy_on,
                     ready: true,
                     error: None,
                     feeds,
@@ -407,7 +406,7 @@ pub async fn park_list_sources() -> Vec<ParkSourceInfo> {
                 name: label.to_string(),
                 homepage: String::new(),
                 description: String::new(),
-                vpn_hint: requires_proxy,
+                vpn_hint: prefers_proxy && !proxy_on,
                 ready: false,
                 error: Some(error),
                 feeds: Vec::new(),

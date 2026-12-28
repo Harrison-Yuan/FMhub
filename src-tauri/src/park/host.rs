@@ -2,7 +2,7 @@
 // Park 宿主能力实现（精简版）
 //
 // 对应官方 NativeHost 的最小可用子集：仅实现只读视频源所需的
-//   - request : 发起 HTTP GET/POST（复用项目 reqwest 客户端，尊重系统代理）
+//   - request : 发起 HTTP GET/POST（直连优先，不通才退回系统代理）
 //   - persist : 插件私有状态写入（落 SQLite，重启保留）
 // 不实现 browser / cookies / chatRequest（本项目的 4 个 AI 短剧站均为 native）。
 //
@@ -16,15 +16,89 @@
 use crate::park::engine::{Capabilities, Error, Invocation};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use serde_json::{json, Map, Value};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
+
+/// 一次请求走的网络通道
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    /// 强制直连（no_proxy）
+    Direct,
+    /// 尊重系统 / 环境变量代理
+    Proxy,
+}
+
+/// 各插件已验证可用的通道：记住一次，后续请求不再重复试错。
+/// 否则每个请求都要先白等一次直连超时（首屏能慢好几秒）。
+static LEARNED_CHANNELS: OnceLock<Mutex<HashMap<String, Channel>>> = OnceLock::new();
+
+fn learned_channels() -> &'static Mutex<HashMap<String, Channel>> {
+    LEARNED_CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_channel(owner: &str, channel: Channel) {
+    if let Ok(mut map) = learned_channels().lock() {
+        map.insert(owner.to_string(), channel);
+    }
+}
+
+fn learnt_channel(owner: &str) -> Option<Channel> {
+    learned_channels()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(owner).copied())
+}
+
+/// 该插件当前该按什么顺序试通道。
+///
+/// 原则是「能直连就绝不绕代理」：没学过就先试直连，代理只作为兜底；
+/// manifest 标了 vpnHint 的反过来（先代理，省一次必然的直连超时），
+/// 但两者都保留另一条通道回退 —— 站点是否真的需要代理是网络事实，
+/// 不该由接入时写死的一句提示永久决定。
+fn attempt_order(owner: &str, prefers_proxy: bool, proxy_available: bool) -> Vec<Channel> {
+    let hint = if prefers_proxy { Channel::Proxy } else { Channel::Direct };
+    let mut order = match learnt_channel(owner) {
+        Some(known) => vec![known, other(known)],
+        None => vec![hint, other(hint)],
+    };
+    order.dedup();
+    if !proxy_available {
+        // 根本没检测到代理时，代理客户端与直连行为一致，不必重复试
+        order.retain(|channel| *channel != Channel::Proxy);
+        if order.is_empty() {
+            order.push(Channel::Direct);
+        }
+    }
+    order
+}
+
+fn other(channel: Channel) -> Channel {
+    match channel {
+        Channel::Direct => Channel::Proxy,
+        Channel::Proxy => Channel::Direct,
+    }
+}
+
+fn client_for(channel: Channel, permissive: bool) -> &'static reqwest::Client {
+    match (channel, permissive) {
+        (Channel::Direct, false) => &fm_core::client::PARK_DIRECT_STRICT,
+        (Channel::Direct, true) => &fm_core::client::PARK_DIRECT_INSECURE,
+        (Channel::Proxy, false) => &fm_core::client::PARK_CLIENT_STRICT,
+        (Channel::Proxy, true) => &fm_core::client::PARK_CLIENT_INSECURE,
+    }
+}
 
 pub struct ParkHost {
     owner: String,
     io: tokio::runtime::Runtime,
     /// 插件 manifest 声明的允许访问域名（空 = 未配置，不限制）
     allowed_domains: Mutex<Vec<String>>,
+    /// manifest 标了 vpnHint：先试代理，但**仍然保留直连回退**，
+    /// 因为「必须代理」常常只是接入者当时的网络环境，不是站点属性
+    prefers_proxy: AtomicBool,
 }
 
 impl ParkHost {
@@ -37,6 +111,7 @@ impl ParkHost {
             owner: owner.to_owned(),
             io,
             allowed_domains: Mutex::new(Vec::new()),
+            prefers_proxy: AtomicBool::new(false),
         })
     }
 
@@ -44,6 +119,10 @@ impl ParkHost {
     pub fn persisted_state(&self) -> Option<Value> {
         fm_core::storage::park_state_get(&self.owner)
             .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn prefers_proxy(&self) -> bool {
+        self.prefers_proxy.load(Ordering::Relaxed)
     }
 
     /// 记录 manifest 里声明的域名白名单
@@ -137,19 +216,49 @@ impl ParkHost {
         };
 
         call.check()?;
-        let strict_req = build(&fm_core::client::PARK_CLIENT_STRICT)?;
-        let response = match self.io.block_on(async { strict_req.send().await }) {
-            Ok(resp) => resp,
-            Err(first_error) => {
-                if !fm_core::client::allow_insecure_tls() {
-                    return Err(classify(first_error));
+        // 依次试「已学到的通道 → 另一条通道」，每条再分严格 / 宽松证书。
+        // 只有传输层失败才换通道：HTTP 403/500 原样交回插件，由它自己判断
+        let proxy_available = fm_core::net::proxy_is_enabled();
+        let allow_insecure = fm_core::client::allow_insecure_tls();
+        let order = attempt_order(&self.owner, self.prefers_proxy(), proxy_available);
+        let mut last_error: Option<(Channel, reqwest::Error)> = None;
+        let mut response: Option<(reqwest::Response, Channel)> = None;
+        for channel in order {
+            let strict = build(client_for(channel, false))?;
+            match self.io.block_on(async { strict.send().await }) {
+                Ok(resp) => {
+                    response = Some((resp, channel));
+                    break;
                 }
-                let fallback_req = build(&fm_core::client::PARK_CLIENT_INSECURE)?;
-                self.io
-                    .block_on(async { fallback_req.send().await })
-                    .map_err(classify)?
+                Err(error) => last_error = Some((channel, error)),
+            }
+            if !allow_insecure {
+                continue;
+            }
+            let permissive = build(client_for(channel, true))?;
+            match self.io.block_on(async { permissive.send().await }) {
+                Ok(resp) => {
+                    response = Some((resp, channel));
+                    break;
+                }
+                Err(error) => last_error = Some((channel, error)),
+            }
+        }
+        let (response, used) = match response {
+            Some(pair) => pair,
+            None => {
+                let (channel, error) = match last_error {
+                    Some(pair) => pair,
+                    None => return Err(Error::Network),
+                };
+                eprintln!(
+                    "[park] {} 请求失败（通道 {channel:?}）: {error}",
+                    self.owner
+                );
+                return Err(classify(error));
             }
         };
+        remember_channel(&self.owner, used);
         let status = response.status().as_u16();
         let final_url = response.url().to_string();
         let headers: Map<String, Value> = response
@@ -187,6 +296,48 @@ fn classify(err: reqwest::Error) -> Error {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 通道试序是全局表驱动，用例各用独立 owner 键，避免并行互相污染
+
+    #[test]
+    fn unlearned_source_tries_direct_first() {
+        let order = attempt_order("t-direct-first", false, true);
+        assert_eq!(order, vec![Channel::Direct, Channel::Proxy]);
+    }
+
+    #[test]
+    fn vpn_hint_tries_proxy_first_but_keeps_direct_fallback() {
+        let order = attempt_order("t-vpn-hint", true, true);
+        assert_eq!(order, vec![Channel::Proxy, Channel::Direct]);
+    }
+
+    #[test]
+    fn no_proxy_means_direct_only() {
+        // 用户没开代理时，「开了代理反而看不到直连资源」这类问题不应存在
+        assert_eq!(attempt_order("t-no-proxy", true, false), vec![Channel::Direct]);
+        assert_eq!(attempt_order("t-no-proxy2", false, false), vec![Channel::Direct]);
+    }
+
+    #[test]
+    fn learned_channel_overrides_hint() {
+        remember_channel("t-learned", Channel::Direct);
+        // 学过直连可用之后，即便 manifest 标了 vpnHint 也先走直连，不再白等代理
+        assert_eq!(attempt_order("t-learned", true, true), vec![Channel::Direct, Channel::Proxy]);
+    }
+
+    #[test]
+    fn each_channel_has_its_own_client() {
+        let direct = client_for(Channel::Direct, false);
+        let proxy = client_for(Channel::Proxy, false);
+        let insecure = client_for(Channel::Direct, true);
+        assert!(!std::ptr::eq(direct, proxy), "直连与代理必须不是同一个客户端");
+        assert!(!std::ptr::eq(direct, insecure), "严格与宽松证书必须不是同一个客户端");
+    }
+}
+
 impl Capabilities for ParkHost {
     fn call(
         &self,
@@ -221,5 +372,9 @@ impl Capabilities for ParkHost {
 
     fn configure(&self, manifest: &Value) {
         self.set_allowed_domains(manifest);
+        self.prefers_proxy.store(
+            manifest["network"]["vpnHint"].as_bool().unwrap_or(false),
+            Ordering::Relaxed,
+        );
     }
 }
