@@ -8,6 +8,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 mod catalog;
+mod classes;
 mod danmaku;
 mod favorites;
 mod health;
@@ -25,6 +26,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use catalog::*;
+pub use classes::*;
 pub use danmaku::*;
 pub use favorites::*;
 pub use health::*;
@@ -42,6 +44,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0002_health_stats",
         include_str!("migrations/0002_health_stats.sql"),
+    ),
+    (
+        "0003_source_class",
+        include_str!("migrations/0003_source_class.sql"),
     ),
 ];
 

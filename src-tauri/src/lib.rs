@@ -213,6 +213,20 @@ async fn fetch_categories() -> Vec<categories::CatDisplayItem> {
     categories::build_mapping(&list).await
 }
 
+/// 分类浏览：后端一次调用完成「该分类 × 各源自己的叶子分类 id」的聚合
+#[tauri::command]
+async fn browse_category(
+    app: tauri::AppHandle,
+    search_id: String,
+    category_name: String,
+    page: Option<i32>,
+) -> Result<SearchResult, String> {
+    let sink: search::SearchSink = Arc::new(move |event| {
+        let _ = app.emit("search-update", &event);
+    });
+    search::browse_category(search_id, category_name, page, sink).await
+}
+
 #[tauri::command]
 async fn fetch_subcategories(category_name: String) -> Vec<categories::SubCategoryItem> {
     categories::get_subcategories(&category_name)
@@ -554,9 +568,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async {
                 let _ = proxy::start().await;
             });
-            // 预热源列表：TVBox 配置拉取放到启动阶段，避免首次搜索额外等待
+            // 预热源列表与分类目录：TVBox 配置、各源 class 接口都放到启动阶段，
+            // 分类浏览要用「各源自己的叶子分类 id」，不能等用户点开分类才开始学
             tauri::async_runtime::spawn(async {
-                let _ = sources::collect_sources().await;
+                let list = sources::collect_sources().await;
+                categories::discover(&list).await;
             });
             // 后台探活：已判定失效的源每 5 分钟轻量重试一次，成功即恢复
             tauri::async_runtime::spawn(async {
@@ -580,6 +596,7 @@ pub fn run() {
             series_skip_plan,
             fetch_categories,
             fetch_subcategories,
+            browse_category,
             fetch_danmaku,
             check_proxy_mode,
             get_proxy_port,

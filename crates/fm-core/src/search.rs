@@ -19,7 +19,7 @@ use crate::sources::is_builtin_source;
 use crate::storage;
 
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -103,7 +103,80 @@ pub fn cancel_search(search_id: Option<&str>) {
     }
 }
 
-/// 搜索视频（主命令）
+// ─── 抓取目标与选源 ───────────────────────────────────────────────────────
+
+/// 单个源的列表请求预算。
+///
+/// 必须显式截断：`client::get_text` 会依次试「直连严格 → 直连宽松 → 代理严格 →
+/// 代理宽松」，被墙的单路就能吃掉 15s 以上。几十个这种请求一起堵在
+/// `FETCH_GATE` 上，活源反而挤不进闸门，表现就是整片 0 资源。
+const FETCH_BUDGET: Duration = Duration::from_secs(6);
+/// `ac=detail` 拿不到内容时退回 `ac=list` 再试一次的预算
+const FALLBACK_BUDGET: Duration = Duration::from_secs(4);
+
+/// 分类浏览一次最多问多少个源（每源一个请求，见 `browse_category`）
+const BROWSE_SOURCES: usize = 10;
+
+/// 浏览首屏「够了」的条数：到数就返回，不再等耗尽预算的死源
+const ENOUGH_ITEMS: usize = 80;
+
+/// 一次要发给某个源的请求
+struct Target {
+    name: String,
+    api_base: String,
+    url: String,
+}
+
+/// 挑出本轮要问的源。
+///
+/// 只跳过「正在冷却」的源，分数低的排到最后由 `limit` 处理；全在冷却时一个都不跳，
+/// 否则一次网络抖动就会让候选集空掉，接下来几分钟都是 0 资源。
+fn pick_sources<'a>(all: &[&'a SourceDef], limit: usize) -> Vec<&'a SourceDef> {
+    let mut alive: Vec<&SourceDef> = all
+        .iter()
+        .copied()
+        .filter(|s| !is_source_cooling(&s.url))
+        .collect();
+    if alive.is_empty() {
+        alive = all.to_vec();
+    }
+    if alive.len() > limit {
+        alive.sort_by_key(|s| std::cmp::Reverse(source_health_score(&s.url)));
+        alive.truncate(limit);
+    }
+    alive
+}
+
+/// 拼出某个源的列表地址；`type_id` 必须是**该源自己的**分类 id
+fn build_target(
+    src: &SourceDef,
+    keyword: &str,
+    type_id: Option<i32>,
+    page: i32,
+    area: &Option<String>,
+    year: Option<i32>,
+) -> Target {
+    let params = mapping::SearchUrlParams {
+        keyword: keyword.to_string(),
+        type_id,
+        page,
+        area: area.clone(),
+        year,
+        // 首页/分类浏览用 ac=detail 拿封面；关键词搜索走 ac=list 再补封面
+        full: keyword.is_empty(),
+    };
+    let handler = source_handlers::get_handler(&src.url);
+    let config = mapping::get_source_config(&src.url);
+    let url = handler.build_list_url(&src.url, config, &params);
+    eprintln!("[search] URL '{}': {}", src.name, url);
+    Target {
+        name: src.name.clone(),
+        api_base: src.url.clone(),
+        url,
+    }
+}
+
+/// 搜索视频（关键词为主）
 ///
 /// Phase 1: 最快源有数据即返回（最多等 6s）
 /// Phase 2: 后台持续收集慢源结果，通过事件推送
@@ -120,10 +193,10 @@ pub async fn search_video(
     on_update: SearchSink,
 ) -> Result<SearchResult, String> {
     let kw = keyword.trim().to_string();
-    let start = Instant::now();
     // 分类浏览需要尽量收全各源；关键词搜索优先快出结果
     let collect_all = collect_all.unwrap_or(false);
     let token = begin_session(&search_id);
+    let pg = page.unwrap_or(1);
 
     eprintln!(
         "[search] ENTER: id='{}' keyword='{}'(len={}), type_id={:?}, category={:?}, page={:?}",
@@ -132,22 +205,13 @@ pub async fn search_video(
         kw.len(),
         type_id,
         category_name,
-        page
+        pg
     );
 
     let all_sources = crate::sources::collect_sources().await;
-    // 只跳过「正在冷却」的源；分数低的源排到最后由 truncate 处理，
-    // 否则一次抖动就能把候选集筛空，接下来几分钟全是 0 资源
-    let mut sources: Vec<&SourceDef> = all_sources
-        .iter()
-        .filter(|s| !is_source_cooling(&s.url))
-        .collect();
-
-    eprintln!(
-        "[search] sources: {} total, {} 未在冷却",
-        all_sources.len(),
-        sources.len()
-    );
+    let pool: Vec<&SourceDef> = all_sources.iter().collect();
+    let limit = if collect_all { 8 } else { usize::MAX };
+    let mut sources = pick_sources(&pool, usize::MAX);
 
     // 分类筛选：优先使用前端传的分类名，再退回 type_id 反查
     let cat_name = category_name
@@ -157,78 +221,168 @@ pub async fn search_video(
         .map(|s| s.to_string())
         .or_else(|| type_id.and_then(categories::lookup_cat_name));
     if let Some(ref name) = cat_name {
-        let mut filtered: Vec<&SourceDef> = Vec::new();
-        for s in &sources {
-            if categories::source_supports_category(&s.url, name) {
-                filtered.push(*s);
-            }
+        let filtered: Vec<&SourceDef> = sources
+            .iter()
+            .filter(|s| categories::source_supports_category(&s.url, name))
+            .copied()
+            .collect();
+        // 筛空了就不筛：分类表覆盖不全时，宁可多问几个源，
+        // 也不能因为「以为它不支持」而把整页变成 0 资源
+        if !filtered.is_empty() {
+            sources = filtered;
         }
-        sources = filtered;
+    }
+    // 先按分类筛源、再按健康度截断：反过来会让「优质 8 源里没这个分类」变成空页面
+    let sources = pick_sources(&sources, limit);
+
+    let targets: Vec<Target> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, src)| {
+            let type_id = cat_name
+                .as_deref()
+                .and_then(|name| categories::plan_source_category(&src.url, name, index))
+                .or_else(|| cat_name.as_deref().and_then(categories::static_type_id_for_name))
+                .or(type_id);
+            build_target(src, &kw, type_id, pg, &area, year)
+        })
+        .collect();
+
+    eprintln!("[search] built {} search URLs", targets.len());
+    Ok(gather(
+        search_id,
+        kw,
+        targets,
+        cat_name,
+        pg,
+        collect_all,
+        token,
+        on_update,
+    )
+    .await)
+}
+
+/// 分类浏览：一次调用即完成「一个分类 × 多个源」的聚合
+///
+/// 关键在前置修复：采集站的片子只挂在叶子分类上，用一级分类（电影=1）的 id
+/// 查各家一律返回 0 条。所以这里逐源把分类翻译成**该源自己的叶子分类 id**，
+/// 并按源序 + 页码轮转，让一页之内铺开覆盖多个叶子分类。
+/// 每个源只需一个请求，页面不再靠「十几次并发」硬凑，也就不会被
+/// 全局限流闸门和上游并发上限一起拖死。
+pub async fn browse_category(
+    search_id: String,
+    category_name: String,
+    page: Option<i32>,
+    on_update: SearchSink,
+) -> Result<SearchResult, String> {
+    let cat = category_name.trim().to_string();
+    let token = begin_session(&search_id);
+    let pg = page.unwrap_or(1).max(1);
+
+    eprintln!("[browse] ENTER: id='{search_id}' category='{cat}' page={pg}");
+
+    let all_sources = crate::sources::collect_sources().await;
+    let pool: Vec<&SourceDef> = all_sources.iter().collect();
+    let candidates = pick_sources(&pool, usize::MAX);
+    // 分类表还没学到就先学一轮（限时）：没有「该源自己的叶子分类 id」就只能猜
+    // 标准 id，而一级分类的标准 id 查出来恒为 0 条，页面必然空。
+    // 学到的结果是一个个落库的，等不满也不会白费。
+    if candidates
+        .iter()
+        .filter(|s| categories::catalog_of(&s.url).is_some())
+        .count()
+        < 3
+    {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            categories::discover(&all_sources),
+        )
+        .await;
+    }
+    // 先只留下「这个分类在该源里能翻译成 type_id」的源，再按健康度截断
+    let usable: Vec<&SourceDef> = candidates
+        .iter()
+        .copied()
+        .filter(|s| categories::plan_source_category(&s.url, &cat, 0).is_some())
+        .collect();
+    let chosen = pick_sources(&usable, BROWSE_SOURCES);
+
+    let mut targets: Vec<Target> = Vec::new();
+    let step = chosen.len().max(1);
+    for (index, src) in chosen.iter().enumerate() {
+        let rotation = index + (pg as usize - 1) * step;
+        if let Some(type_id) = categories::plan_source_category(&src.url, &cat, rotation) {
+            targets.push(build_target(src, "", Some(type_id), pg, &None, None));
+        }
     }
 
-    // 分类浏览一次要拉多个子分类，参与源过多会导致请求量爆炸；
-    // 只取前面的内置优质源，关键词搜索仍然用全部源。
-    // 先按健康度排序：曾成功过的源优先，避免「前 8 个里一半是死的」。
-    if collect_all && sources.len() > 8 {
-        sources.sort_by_key(|s| std::cmp::Reverse(source_health_score(&s.url)));
-        sources.truncate(8);
+    // 该分类一个源都对不上（分类表还没学到、或这是用户自定义的冷门分类）：
+    // 退回标准 id 问一轮，也比直接返回空页面强
+    if targets.is_empty() {
+        let fallback = pick_sources(&candidates, BROWSE_SOURCES);
+        let type_id = categories::static_type_id_for_name(&cat);
+        targets = fallback
+            .iter()
+            .map(|src| build_target(src, "", type_id, pg, &None, None))
+            .collect();
     }
 
-    let total_sources = sources.len() as u32;
+    eprintln!(
+        "[browse] '{cat}' page={pg}: 问 {} 个源（共 {} 个候选）",
+        targets.len(),
+        candidates.len()
+    );
+    Ok(gather(
+        search_id,
+        String::new(),
+        targets,
+        Some(cat),
+        pg,
+        true,
+        token,
+        on_update,
+    )
+    .await)
+}
+
+/// 按目标列表并发抓取，首批在窗口内收，剩下的后台继续推
+///
+/// 等待窗口必须盖过最慢的可用源：被运营商劫持的采集站要绕系统代理，单源实测 4–6s。
+/// 关键词搜索有 search-update 增量事件补齐，首批可以早退；
+/// 分类浏览由调用方 await 直接取结果（该视图不消费增量事件），
+/// 窗口比源延迟短就会整页返回 0 条，看起来像「所有源都失效了」。
+/// 收全所有源即提前结束，网络健康时仍然是 1–2s 出结果。
+async fn gather(
+    search_id: String,
+    kw: String,
+    targets: Vec<Target>,
+    cat_name: Option<String>,
+    page: i32,
+    collect_all: bool,
+    token: CancellationToken,
+    on_update: SearchSink,
+) -> SearchResult {
+    let start = Instant::now();
+    let total_sources = targets.len() as u32;
     if total_sources == 0 {
-        return Ok(SearchResult {
+        return SearchResult {
             items: vec![],
             elapsed_ms: 0,
             local: false,
             sources_total: 0,
             sources_responding: 0,
-        });
+        };
     }
-
-    let pg = page.unwrap_or(1);
-
-    // 构建搜索 URL 列表
-    let build_urls = |year_val: Option<i32>| -> Vec<(String, String, String)> {
-        sources
-            .iter()
-            .map(|src| {
-                let actual_tid = cat_name
-                    .as_ref()
-                    .and_then(|name| categories::get_type_id_for_source(name, &src.url))
-                    .or_else(|| cat_name.as_ref().and_then(|n| categories::static_type_id_for_name(n)))
-                    .or(type_id);
-                let params = mapping::SearchUrlParams {
-                    keyword: kw.clone(),
-                    type_id: actual_tid,
-                    page: pg,
-                    area: area.clone(),
-                    year: year_val,
-                    // 首页/分类浏览用 detail 拿封面；关键词搜索走 list 再补封面
-                    full: kw.is_empty(),
-                };
-                let handler = source_handlers::get_handler(&src.url);
-                let config = mapping::get_source_config(&src.url);
-                let url = handler.build_list_url(&src.url, config, &params);
-
-                eprintln!("[search] URL '{}': {}", src.name, url);
-
-                (src.name.clone(), src.url.clone(), url)
-            })
-            .collect()
-    };
-
-    let search_urls = build_urls(year);
-    eprintln!("[search] built {} search URLs", search_urls.len());
 
     // ── Channel: 所有源查询结果汇集于此 ──
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<VideoItem>)>();
     let semaphore = Arc::clone(&FETCH_GATE);
 
-    for (name, api_base, search_url) in &search_urls {
+    for target in &targets {
         let tx = tx.clone();
-        let name = name.clone();
-        let api_base = api_base.clone();
-        let search_url = search_url.clone();
+        let name = target.name.clone();
+        let api_base = target.api_base.clone();
+        let search_url = target.url.clone();
         let keyword = kw.clone();
         let category = cat_name.clone();
         let token = token.clone();
@@ -243,17 +397,24 @@ pub async fn search_video(
             if token.is_cancelled() {
                 return;
             }
-            let mut result =
-                fetch_source(&name, &search_url, &api_base, &keyword, category.as_deref()).await;
-            // 兜底：个别源不支持 ac=detail 列表，退回 ac=list
-            let need_fallback = match &result {
-                Ok(items) => items.is_empty(),
-                Err(_) => true,
-            };
-            if need_fallback && search_url.contains("ac=detail") && !token.is_cancelled() {
+            // 每个请求都带预算：闸门只有 16 个名额，慢源占着不放就把整页拖成 0 资源
+            let mut result = tokio::time::timeout(
+                FETCH_BUDGET,
+                fetch_source(&name, &search_url, &api_base, &keyword, category.as_deref()),
+            )
+            .await
+            .unwrap_or_else(|_| Err(format!("[{name}] 超时")));
+            // 兜底：个别源不支持 ac=detail 列表，退回 ac=list。
+            // 只在「这一路根本没答上」时退——合法 JSON 里的空 list 是源在说
+            // 「这个分类没片子」，再等一轮兜底只会白占着首屏窗口。
+            if result.is_err() && search_url.contains("ac=detail") && !token.is_cancelled() {
                 let list_url = search_url.replace("ac=detail", "ac=list");
-                result =
-                    fetch_source(&name, &list_url, &api_base, &keyword, category.as_deref()).await;
+                result = tokio::time::timeout(
+                    FALLBACK_BUDGET,
+                    fetch_source(&name, &list_url, &api_base, &keyword, category.as_deref()),
+                )
+                .await
+                .unwrap_or_else(|_| Err(format!("[{name}] 超时")));
             }
             if token.is_cancelled() {
                 return;
@@ -274,11 +435,13 @@ pub async fn search_video(
     let mut items = Vec::new();
     let mut source_count = 0u32;
     // 等待窗口必须盖过最慢的可用源：被运营商劫持的采集站要绕系统代理，单源实测 4–6s。
+    // 窗口还要不小于「单源预算 + 兜底预算」（FETCH_BUDGET + FALLBACK_BUDGET），
+    // 否则晚到的结果明明已经发出来了，却在这次 await 之后才到，白丢。
     // 关键词搜索有 search-update 增量事件补齐，首批可以早退；
     // 分类浏览由调用方 await 直接取结果（该视图不消费增量事件），
     // 窗口比源延迟短就会整页返回 0 条，看起来像「所有源都失效了」。
     // 收全所有源即提前结束，网络健康时仍然是 1–2s 出结果。
-    let deadline_secs = if collect_all { 8 } else { 6 };
+    let deadline_secs = if collect_all { 10 } else { 6 };
     let initial_deadline = tokio::time::sleep(std::time::Duration::from_secs(deadline_secs));
     tokio::pin!(initial_deadline);
 
@@ -292,9 +455,15 @@ pub async fn search_video(
                         let had_items = !v.is_empty();
                         items.append(&mut v);
                         // 关键词搜索：第一个有结果的源即可返回
-                        // 分类浏览（collect_all）：等所有源都回报或到超时
+                        // 分类浏览（collect_all）：等所有源都回报或到超时，
+                        // 但收够一屏就提前走——死源要耗尽自己的预算才回报，
+                        // 等齐会让首屏固定耗掉整个窗口，空等 9 秒不如先看到 80 条
                         if collect_all {
-                            if source_count >= total_sources { break; }
+                            if source_count >= total_sources
+                                || (items.len() >= ENOUGH_ITEMS && source_count >= 3)
+                            {
+                                break;
+                            }
                         } else if had_items {
                             break;
                         }
@@ -336,24 +505,24 @@ pub async fn search_video(
     };
 
     eprintln!(
-        "[search] '{}'(t={:?},pg={}): {} 条(首批), {}个源, {}ms",
+        "[search] '{}'(cat={:?},pg={}): {} 条(首批), {}个源, {}ms",
         kw,
-        type_id,
-        pg,
+        cat_name,
+        page,
         result.items.len(),
         source_count,
         elapsed
     );
 
     if token.is_cancelled() {
-        return Ok(result);
+        return result;
     }
 
     // ── Phase 2: 后台收集 + 事件推送 ──
     // 只推送「之前没发过」的条目（按 源+id 判断），前端按标题聚合展示
     let kw_owned = kw.clone();
-    let tid = type_id;
-    let pg2 = pg;
+    let tid = cat_name;
+    let pg2 = page;
     let sid = search_id.clone();
     let token2 = token.clone();
     tokio::spawn(async move {
@@ -399,7 +568,7 @@ pub async fn search_video(
 
         if !token2.is_cancelled() {
             eprintln!(
-                "[search] '{}'(t={:?},pg={}): 全部完成, {}个源, {}条",
+                "[search] '{}'(cat={:?},pg={}): 全部完成, {}个源, {}条",
                 kw_owned,
                 tid,
                 pg2,
@@ -409,7 +578,7 @@ pub async fn search_video(
         }
     });
 
-    Ok(result)
+    result
 }
 
 /// 异步批量写入本地片库（不阻塞搜索主链路）

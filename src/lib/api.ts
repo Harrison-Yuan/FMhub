@@ -89,24 +89,23 @@ export async function searchLocal(
   }
 }
 
-/** 按分类名浏览：各源 type_id 不同，名称由后端翻译成每源真实 type_id。
+/** 分类浏览：分类名由后端翻译成各源自己的「叶子分类」type_id，一次调用聚合多源。
+ *  采集站的片子只挂在叶子分类上，前端不必再按二级分类逐个发请求。
  *  同一批并发请求可传同一个 searchId，共享会话互不取消。 */
-export async function searchCategory(
+export async function browseCategory(
   categoryName: string,
   page = 1,
-  collectAll = true,
   searchId?: string,
 ): Promise<SearchResult> {
-  return searchVideo(
-    searchId ?? nextSearchId(),
-    "",
-    undefined,
-    page,
-    undefined,
-    undefined,
-    categoryName,
-    collectAll,
-  );
+  try {
+    return await invoke<SearchResult>("browse_category", {
+      searchId: searchId ?? nextSearchId(),
+      categoryName,
+      page,
+    });
+  } catch (e) {
+    throw parseError(e);
+  }
 }
 
 export async function getVideoDetail(

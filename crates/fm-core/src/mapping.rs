@@ -22,7 +22,6 @@
 // source_handlers/ 下各独立文件中维护，互不影响。
 // ═══════════════════════════════════════════════════════════════════════════════
 
-use std::collections::HashMap;
 use url::Url;
 
 // ─── URL 构建 ─────────────────────────────────────────────────────────────
@@ -97,6 +96,54 @@ pub fn resolve_display_name(raw_name: &str) -> &str {
         }
     }
     raw_name
+}
+
+// ─── 同义分类名 ──────────────────────────────────────────────────────────
+//
+// 同一个二级分类在各源里叫法不同：火狐把国产剧叫「内地剧」、非凡叫「国产剧」、
+// 百度叫「大陆剧」。界面上只出现一个规范名，发请求时按同义名单翻译成
+// 每个源自己的分类，否则「按名称匹配」会让一大半源被判定成不支持该分类。
+
+/// 互为同义的分类名（每组第一个是界面上显示的规范名）
+pub const CATEGORY_SYNONYMS: &[&[&str]] = &[
+    &["国产剧", "内地剧", "大陆剧", "内地", "国产"],
+    &["港台剧", "香港剧", "港剧", "台湾剧", "台剧", "港台"],
+    &["日韩剧", "韩国剧", "韩剧", "日本剧", "日剧", "日韩"],
+    &["欧美剧", "海外剧", "美剧", "英剧", "欧美"],
+    &["泰剧", "泰国剧", "马泰剧", "新马剧"],
+    &["国产动漫", "中国动漫", "国漫", "大陆动漫"],
+    &["日韩动漫", "日本动漫", "日漫", "韩国动漫"],
+    &["欧美动漫", "美国动漫", "西洋动漫"],
+    &["大陆综艺", "国产综艺", "内地综艺"],
+    &["动作片", "动作电影"],
+    &["喜剧片", "喜剧电影"],
+    &["爱情片", "爱情电影"],
+    &["科幻片", "科幻电影"],
+    &["恐怖片", "恐怖电影"],
+    &["剧情片", "剧情电影"],
+];
+
+/// 两个分类名是否指同一件事（先归一别名，再比同义组）
+pub fn name_equivalent(a: &str, b: &str) -> bool {
+    let a = resolve_display_name(a.trim());
+    let b = resolve_display_name(b.trim());
+    if a == b {
+        return true;
+    }
+    CATEGORY_SYNONYMS
+        .iter()
+        .any(|group| group.contains(&a) && group.contains(&b))
+}
+
+/// 分类名的规范写法（同义组里第一个名字，用于生成筛选标签）
+pub fn canonical_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    for group in CATEGORY_SYNONYMS {
+        if group.contains(&trimmed) {
+            return group[0];
+        }
+    }
+    trimmed
 }
 
 // ─── Per-source 结构化配置 ────────────────────────────────────────────────
@@ -176,6 +223,61 @@ pub fn get_subcategories(parent_type_id: i32) -> Vec<(i32, &'static str)> {
         .collect()
 }
 
+/// 一级分类常见的叶子分类名（按名称认领，不依赖 type_id）
+///
+/// 相当一部分采集源（无尽、百度采集）的 class 接口不带 type_pid，
+/// 光看父子关系会把一级分类当成叶子。而采集站的片子只挂在叶子分类上——
+/// 用一级分类的 id 查会稳定返回 0 条。所以这类源改按名称认领叶子分类。
+pub const STANDARD_CHILDREN: &[(&str, &[&str])] = &[
+    (
+        "电影",
+        &[
+            "动作片", "喜剧片", "爱情片", "科幻片", "恐怖片", "剧情片", "战争片", "悬疑片",
+            "犯罪片", "奇幻片", "灾难片", "伦理片", "记录片", "动画片", "动画电影", "微电影",
+        ],
+    ),
+    (
+        "电视剧",
+        &[
+            "国产剧", "内地剧", "大陆剧", "港台剧", "香港剧", "台湾剧", "日韩剧", "韩国剧",
+            "日本剧", "欧美剧", "海外剧", "马泰剧", "泰国剧", "新马剧", "短剧", "美剧", "韩剧",
+            "日剧",
+        ],
+    ),
+    (
+        "综艺",
+        &[
+            "大陆综艺", "国产综艺", "港台综艺", "日韩综艺", "欧美综艺", "海外综艺", "搞笑综艺",
+            "音乐综艺", "真人秀",
+        ],
+    ),
+    (
+        "动漫",
+        &[
+            "国产动漫", "中国动漫", "日韩动漫", "日本动漫", "欧美动漫", "港台动漫", "海外动漫",
+            "动画片", "动画电影", "热血动漫", "推理动漫",
+        ],
+    ),
+];
+
+/// 该一级分类的常见叶子分类名；不是已知一级分类时返回空
+pub fn standard_children(parent_name: &str) -> &'static [&'static str] {
+    let name = resolve_display_name(parent_name.trim());
+    STANDARD_CHILDREN
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, kids)| *kids)
+        .unwrap_or(&[])
+}
+
+/// 该名称是不是某个一级分类的叶子分类（用于源没给 type_pid 时分辨层级）
+pub fn is_leaf_name(name: &str) -> bool {
+    STANDARD_CHILDREN
+        .iter()
+        .flat_map(|(_, kids)| kids.iter())
+        .any(|kid| name_equivalent(kid, name))
+}
+
 /// 获取指定分类的父分类 type_id
 /// - 返回 None 表示一级分类（type_pid=0）
 /// - 返回 Some(pid) 表示二级分类，pid 为父分类 type_id
@@ -219,57 +321,10 @@ pub fn get_source_config(source_url: &str) -> Option<&'static SourceConfig> {
         .find(|cfg| source_url.contains(cfg.url_prefix))
 }
 
-// ─── 构建 type_id 映射 ────────────────────────────────────────────────────
-
-/// 构建 per-source type_id 映射（基于静态映射 + 各平台参数映射）
-///
-/// 参数 `per_source_configs` 接收各平台独立的 SourceConfig 列表，
-/// 由调用者传入（通常来自 source_handlers::all_configs()）。
-///
-/// 返回 type_name → {key → type_id}
-/// key 可以是：
-///   - "" 空字符串（通配所有源）
-///   - URL 前缀（如 "cj.lziapi.com"，前缀匹配）
-///   - 别名（如 "连续剧"，标记为 0 表示需要合并到核心分类）
-pub fn build_static_per_source(
-    per_source_configs: &[&'static SourceConfig],
-) -> HashMap<String, HashMap<String, i32>> {
-    let mut result: HashMap<String, HashMap<String, i32>> = HashMap::new();
-
-    // ── 核心分类（type_id 1-4）：所有源通用 ──
-    for (tid, tname) in CORE_CATEGORIES {
-        let entry = result.entry(tname.to_string()).or_default();
-        entry.insert(String::new(), *tid);
-    }
-
-    // ── 别名映射 ──
-    for (alias, display) in CATEGORY_ALIASES {
-        let entry = result.entry(display.to_string()).or_default();
-        entry.insert(alias.to_string(), 0); // 0 表示别名标记
-    }
-
-    // ── Per-source 扩展映射（来自各平台独立配置） ──
-    for cfg in per_source_configs {
-        for (tid, tname) in cfg.categories {
-            let entry = result.entry(tname.to_string()).or_default();
-            if !entry.contains_key(cfg.url_prefix) {
-                entry.insert(cfg.url_prefix.to_string(), *tid);
-            }
-        }
-    }
-
-    // ── 兜底扩展（type_id 6-15）：空 key 通配，由动态发现替代 ──
-    for (tid, tname) in FALLBACK_EXTENDED {
-        let entry = result.entry(tname.to_string()).or_default();
-        entry.entry(String::new()).or_insert(*tid);
-    }
-
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn build_api_url_replaces_managed_query_and_keeps_others() {
@@ -299,5 +354,26 @@ mod tests {
         assert_eq!(get_parent_type_id(1), None);
         assert_eq!(get_parent_type_id(12), Some(2));
         assert!(get_subcategories(1).iter().any(|(_, name)| *name == "喜剧片"));
+    }
+
+    #[test]
+    fn same_category_under_different_names_matches() {
+        // 各源对同一分类叫法不同，界面只显示规范名
+        assert!(name_equivalent("国产剧", "内地剧"));
+        assert!(name_equivalent("港台剧", "香港剧"));
+        assert!(name_equivalent("动漫片", "动漫"));
+        assert!(!name_equivalent("国产剧", "欧美剧"));
+        assert_eq!(canonical_name("内地剧"), "国产剧");
+        assert_eq!(canonical_name("冷门分类"), "冷门分类");
+    }
+
+    #[test]
+    fn leaf_names_are_not_top_level() {
+        assert!(is_leaf_name("动作片"));
+        assert!(is_leaf_name("内地剧"));
+        assert!(!is_leaf_name("电影"));
+        assert!(!is_leaf_name("体育赛事"));
+        assert!(standard_children("电影").contains(&"恐怖片"));
+        assert!(standard_children("体育赛事").is_empty());
     }
 }
