@@ -97,11 +97,9 @@ jobs:
           echo "NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
-          # rquickjs-sys 没有 android 的预生成绑定，只能现场跑 bindgen。
-          # 它开了 detect_include_paths(true)，会把宿主的 /usr/include 一起塞给 clang，
-          # 于是交叉编译时去找 glibc 的 bits/libc-header-start.h，必然 fatal error。
-          # 正解是把 clang 指到 NDK sysroot；两个 ABI 的 triple 不同，只能按 target 分别给
-          # （bindgen 读 BINDGEN_EXTRA_CLANG_ARGS_<TARGET>，取不到才退回不带后缀的那个）。
+          # rquickjs-sys 没有 android 的预生成绑定，只能现场跑 bindgen；它开了
+          # detect_include_paths(true)，不给 NDK sysroot 就会把宿主的 /usr/include 塞给
+          # clang，交叉编译时去找 glibc 的 bits/libc-header-start.h，必然 fatal error。
           case "$(uname -m)" in
             aarch64|arm64) PREBUILT="linux-aarch64" ;;
             *)             PREBUILT="linux-x86_64" ;;
@@ -112,14 +110,31 @@ jobs:
             ls "$SDK/ndk/$NDK_VERSION/toolchains/llvm/prebuilt" 2>/dev/null
             exit 1
           }
-          echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64-linux-android=--target=aarch64-linux-android24 --sysroot=$SYSROOT" >> "$GITHUB_ENV"
-          echo "BINDGEN_EXTRA_CLANG_ARGS_armv7-linux-androideabi=--target=armv7a-linux-androideabi24 --sysroot=$SYSROOT" >> "$GITHUB_ENV"
-          echo "SYSROOT=$SYSROOT"
+
+          # 只能走 cargo 配置文件，不能用环境变量：tauri 是用白名单环境（25 个变量，
+          # 只有 NDK_HOME / CARGO_TARGET_* 那些）启动 gradle 的，而真正编出 rquickjs 的
+          # cargo 是 gradle 的 rust 任务通过 node 回调 tauri CLI 跑的，
+          # 步骤里 export 的 BINDGEN_EXTRA_CLANG_ARGS_* 到不了那里。
+          # cargo 的 [env] 由 cargo 自己注入 build script，与父进程环境无关，
+          # force=true 保证外层 CLI 与 gradle 两条路径拿到同一个值（否则
+          # build.rs 的 rerun-if-env-changed 指纹来回翻，C 源码要重编两遍）。
+          # 只给 --sysroot 不给 --target：bindgen 在没显式 target 时会按 cargo 的
+          # TARGET 自动插一个，aarch64 / armv7 / i686 / x86_64 四个 ABI 共用一条即可。
+          mkdir -p src-tauri/.cargo
+          cat > src-tauri/.cargo/config.toml <<TOML
+          # CI 生成：交叉编译 android 时让 bindgen 用 NDK 的头文件，不要动
+          [env]
+          BINDGEN_EXTRA_CLANG_ARGS = { value = "--sysroot=$SYSROOT", force = true }
+          TOML
+          echo "--- src-tauri/.cargo/config.toml ---"; cat src-tauri/.cargo/config.toml
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        # 四个 ABI 都要装：buildSrc 的 rust 插件默认给 aarch64/armv7/i686/x86_64
+        # 各建一个 rustBuild 任务，universal 包的 mergeJniLibFolders 依赖全部四个，
+        # 只 --target aarch64 armv7 并不会让 gradle 少编另外两个
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
