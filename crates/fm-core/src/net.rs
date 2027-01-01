@@ -8,12 +8,42 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use url::{Host, Url};
 
 // ─── 代理探测 ────────────────────────────────────────────────────────────────
 
+/// TUN 探测结果缓存时长。
+///
+/// 探测本身要 spawn 系统进程（Windows 上是 `ipconfig /all`，约 200 ms），而插件每个
+/// 请求都会问一次「当前有没有代理」。不缓存的话：①每秒创建十几个进程，CPU 与磁盘
+/// 白白被吃掉；②Windows 上每次 spawn 都会创建一个控制台窗口，界面上就表现为黑框
+/// 一闪一闪。缓存 15 s 足以跟上网卡/代理的切换速度，又不会把探测打满。
+const TUN_PROBE_TTL: Duration = Duration::from_secs(15);
+
+static TUN_PROBE_CACHE: LazyLock<Mutex<Option<(Instant, bool)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 /// 检测是否存在虚拟网卡模式的代理（Clash TUN / Surge / V2Ray / WireGuard 等）
+///
+/// 结果按 [`TUN_PROBE_TTL`] 缓存，同一时间窗内的高频调用只真正探测一次。
 pub fn detect_tun_proxy() -> bool {
+    if let Ok(cache) = TUN_PROBE_CACHE.lock() {
+        if let Some((at, hit)) = *cache {
+            if at.elapsed() < TUN_PROBE_TTL {
+                return hit;
+            }
+        }
+    }
+    let hit = detect_tun_proxy_uncached();
+    if let Ok(mut cache) = TUN_PROBE_CACHE.lock() {
+        *cache = Some((Instant::now(), hit));
+    }
+    hit
+}
+
+fn detect_tun_proxy_uncached() -> bool {
     #[cfg(target_os = "macos")]
     {
         let Ok(output) = std::process::Command::new("ifconfig").output() else {
@@ -54,8 +84,22 @@ pub fn detect_tun_proxy() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+
+        /// CREATE_NO_WINDOW：不给子进程分配控制台。
+        /// 不加这个标志时，`ipconfig` 会新建一个控制台窗口（window class
+        /// `ConsoleWindowClass`），在 Tauri 界面上就是那个反复闪现的黑色命令行框。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         // ipconfig /all 会列出网卡描述，代理的虚拟网卡通常带有这些关键字
-        let Ok(output) = std::process::Command::new("ipconfig").arg("/all").output() else {
+        let Ok(output) = std::process::Command::new("ipconfig")
+            .arg("/all")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
             return false;
         };
         let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
