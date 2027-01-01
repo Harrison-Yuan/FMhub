@@ -236,6 +236,24 @@ jobs:
           open(path, "w", encoding="utf-8").write(text)
           PY
 
+          # 横屏让画面伸进挖孔区（视频真正贴边），竖屏保持系统避让不动；
+          # 按钮位置由 CSS 的 env(safe-area-inset-*) 负责。
+          # 主题名跟着 tauri 配置变（本地与 CI 的 identifier 不同），所以从生成的
+          # themes.xml 里读，不写死。目录带 -v27：该属性是 API 27 才有的。
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          base = pathlib.Path("src-tauri/gen/android/app/src/main/res/values/themes.xml")
+          out = pathlib.Path("src-tauri/gen/android/app/src/main/res/values-land-v27/themes.xml")
+          text = base.read_text(encoding="utf-8")
+          item = '\n        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>'
+          patched = re.sub(r"(<style\b[^/>]*>)", lambda m: m.group(1) + item, text)
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(patched, encoding="utf-8")
+          print(f"===== values-land-v27/themes.xml =====\n{patched}")
+          PY
+
           if [ "$SIGNING" = "persistent" ]; then
             cat >> "$GRADLE" <<'KTS'
 

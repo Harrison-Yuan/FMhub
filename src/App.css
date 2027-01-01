@@ -980,6 +980,15 @@ select option {
   }
 }
 
+/* 把手宽度交给样式表（原来写在内联 style 里，手机横屏撑不开命中区）；
+   文字只在手机横屏露出，见下面 data-handheld 的 landscape 块 */
+.drawer-toggle {
+  width: 20px;
+}
+.drawer-toggle-label {
+  display: none;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════════
    手机形态：安全区 + 播放器顶栏收起 + 横屏版式
 
@@ -994,8 +1003,10 @@ select option {
 html[data-handheld="1"] {
   --fm-safe-t: max(env(safe-area-inset-top), 24px);
   --fm-safe-b: max(env(safe-area-inset-bottom), 14px);
-  --fm-safe-l: max(env(safe-area-inset-left), 14px);
-  --fm-safe-r: max(env(safe-area-inset-right), 14px);
+  /* 横屏开了 shortEdges（见 release-android.yml 的 values-land 主题），画面会伸进挖孔区，
+     左右下限取 24px：老内核不上报 insets 时按钮也不会压在摄像头上 */
+  --fm-safe-l: max(env(safe-area-inset-left), 24px);
+  --fm-safe-r: max(env(safe-area-inset-right), 24px);
 }
 
 /* ── 播放器顶部：默认只留返回 + 「⋯」，画面顶部不再被一排按钮压住 ── */
@@ -1027,9 +1038,31 @@ html[data-handheld="1"] .fm-player-toolbar {
 }
 html[data-handheld="1"] .fm-tool-toggle {
   min-width: 46px;
-  height: 38px;
+  height: 40px;
   padding: 0 14px;
   font-size: 16px;
+}
+/* ── 触屏基线 ──
+   命中区按 Material 的 48dp / Web 的 44px 取 44：拇指在横屏下最容易点空，
+   视觉尺寸靠字号控制，不靠压缩点击区省空间。 */
+html[data-handheld="1"] .nav-item,
+html[data-handheld="1"] .sidebar-tv-toggle {
+  height: 44px;
+}
+/* 抽屉把手只有 20px 宽，横屏时基本点不中 */
+html[data-handheld="1"] .drawer-toggle {
+  width: 34px;
+}
+/* WebView 点击会刷一层灰色高亮，长按还能选中按钮文字 */
+html[data-handheld="1"] button {
+  -webkit-tap-highlight-color: transparent;
+}
+html[data-handheld="1"] .nav-item,
+html[data-handheld="1"] .detail-back,
+html[data-handheld="1"] .drawer-toggle,
+html[data-handheld="1"] .fm-player-toolbar {
+  -webkit-user-select: none;
+  user-select: none;
 }
 html[data-handheld="1"] .fm-player-toolbar:not(.fm-tools-open) > *:not(.fm-tool-toggle) {
   display: none;
@@ -1142,7 +1175,8 @@ html[data-handheld="1"] .downloads-pop {
   }
   html[data-handheld="1"] .sidebar-shell {
     gap: 8px;
-    padding: calc(2px + env(safe-area-inset-top)) var(--fm-safe-r) 2px var(--fm-safe-l);
+    /* 竖向只剩 400px 左右：条内不再留上下 padding，44px 全部留给命中区 */
+    padding: env(safe-area-inset-top) var(--fm-safe-r) 0 var(--fm-safe-l);
   }
   /* 横屏竖向只剩 400px 左右，品牌字标先让位给内容 */
   html[data-handheld="1"] .sidebar-brand .brand-text {
@@ -1150,8 +1184,15 @@ html[data-handheld="1"] .downloads-pop {
   }
   html[data-handheld="1"] .nav-item,
   html[data-handheld="1"] .sidebar-tv-toggle {
-    height: 30px;
-    font-size: 12px;
+    font-size: 12.5px;
+  }
+  /* 横屏抽屉是盖在画面上的浮层，光一个箭头不好发现，这里露出文字 */
+  html[data-handheld="1"] .drawer-toggle-label {
+    display: block;
+    /* 把手只有 34px 宽，竖排正好占满高度 */
+    writing-mode: vertical-rl;
+    font-size: 11.5px;
+    letter-spacing: 2px;
   }
 }
 

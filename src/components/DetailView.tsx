@@ -1261,7 +1261,6 @@ export function DetailView({
           className="drawer-toggle group absolute z-30 flex items-center justify-center rounded-l-md transition-all duration-300"
           style={{
             height: 64,
-            width: 20,
             top: "50%",
             transform: "translateY(-50%)",
             right: drawerOpen ? "var(--drawer-w, 300px)" : 0,
@@ -1295,6 +1294,7 @@ export function DetailView({
               d="M9 5l7 7-7 7"
             />
           </svg>
+          <span className="drawer-toggle-label">选集</span>
         </button>
 
         {/* ── Right: Info drawer ── */}
