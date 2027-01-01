@@ -12,10 +12,10 @@
 
 <p align="center">
   <a href="https://github.com/Harrison-Yuan/FMhub/releases">
-    <img src="https://img.shields.io/github/v/release/Harrison-Yuan/FMhub?style=flat&label=最新版本&color=007aff" alt="Release">
+    <img src="https://img.shields.io/github/v/release/Harrison-Yuan/FMhub?style=flat&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=007aff" alt="Release">
   </a>
   <a href="https://github.com/Harrison-Yuan/FMhub/actions/workflows/release.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/Harrison-Yuan/FMhub/release.yml?style=flat&label=构建状态&color=34c759" alt="Build">
+    <img src="https://img.shields.io/github/actions/workflow/status/Harrison-Yuan/FMhub/release.yml?style=flat&label=%E6%9E%84%E5%BB%BA%E7%8A%B6%E6%80%81&color=34c759" alt="Build">
   </a>
   <a href="https://github.com/Harrison-Yuan/FMhub/blob/main/LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue?style=flat&color=ff9500" alt="License">
