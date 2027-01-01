@@ -1009,14 +1009,26 @@ html[data-handheld="1"] {
   --fm-safe-r: max(env(safe-area-inset-right), 24px);
 }
 
+/* 外壳高度：手机形态一律按动态视口，不放在窄屏媒体查询里。
+   否则横屏高度超过媒体查询上限的机型会回落到 100vh —— 那个值包含已被系统 UI 收走的
+   部分，播放器底边正好被顶到可视区外。 */
+html[data-handheld="1"] .h-screen {
+  height: 100vh;
+  height: 100dvh;
+}
+
 /* ── 播放器顶部：默认只留返回 + 「⋯」，画面顶部不再被一排按钮压住 ── */
 html:not([data-handheld="1"]) .fm-tool-toggle {
   display: none;
 }
-/* 状态栏/挖孔那条带留给界面，画面从带子下面开始，按钮也就不会钻到摄像头底下 */
+/* 状态栏/挖孔那条带留给界面，画面从带子下面开始，按钮也就不会钻到摄像头底下。
+   上限用 dvh（动态视口高度）：地址栏/手势条收起时 vh 会偏大，把画面顶出可视区；
+   第二行在不支持 dvh 的内核上自动回退到上一行的 vh。 */
 html[data-handheld="1"] .detail-stage {
   flex: none;
-  height: clamp(170px, calc(100vw * 9 / 16 + var(--fm-safe-t) + 10px), 48vh);
+  min-width: 0;
+  height: clamp(170px, calc(100vw * 9 / 16 + var(--fm-safe-t)), 48vh);
+  height: clamp(170px, calc(100vw * 9 / 16 + var(--fm-safe-t)), 48dvh);
   padding-top: var(--fm-safe-t);
 }
 html[data-handheld="1"] .detail-back {
@@ -1150,13 +1162,10 @@ html[data-handheld="1"] .downloads-pop {
     right: auto;
     width: min(320px, 62vw);
   }
+  /* 横屏抽屉**停靠**在右侧而不是浮在画面上：播放器只吃剩余宽度，
+     画面任何时候都完整可见，不会被浮层盖掉一块（竖屏才是上下堆叠） */
   html[data-handheld="1"] .glass-drawer {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 35;
-    flex: none;
+    flex: 0 0 auto;
     padding-right: env(safe-area-inset-right);
     border-top: none;
     border-left: 1px solid var(--border);
